@@ -1,96 +1,314 @@
 
 const express = require("express");
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 
-const instruments = [
-  "BTCUSD", "ETHUSD", "XAUUSD",
-  "EURUSD", "GBPUSD", "USDJPY",
-  "AUDUSD", "US30", "NAS100",
-  "USOIL", "SPX500", "XAGUSD"
-];
+const API = "https://api.primexbt.com";
+const SYMBOL = process.env.PRIMEXBT_SYMBOL || "BTC/USD";
+
+const INTERVALS = {
+  "5M": 5 * 60 * 1000,
+  "15M": 15 * 60 * 1000
+};
+
+async function getBars(barSize) {
+  const params = new URLSearchParams({
+    symbol: SYMBOL,
+    barSize,
+    limit: "200"
+  });
+
+  const response = await fetch(
+    `${API}/v3/trading/bars?${params.toString()}`
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `PrimeXBT Bars ${barSize}: HTTP ${response.status}`
+    );
+  }
+
+  const data = await response.json();
+
+  if (!Array.isArray(data.bars)) {
+    throw new Error("Invalid candle response");
+  }
+
+  const now = Date.now();
+
+  return data.bars
+    .filter(bar =>
+      Number.isFinite(bar.time) &&
+      Number.isFinite(bar.open) &&
+      Number.isFinite(bar.high) &&
+      Number.isFinite(bar.low) &&
+      Number.isFinite(bar.close)
+    )
+    .filter(bar =>
+      bar.time + INTERVALS[barSize] <= now
+    )
+    .sort((a, b) => a.time - b.time);
+}
+
+function ema(values, period) {
+  if (values.length < period) return null;
+
+  const multiplier = 2 / (period + 1);
+  let result = values
+    .slice(0, period)
+    .reduce((a, b) => a + b, 0) / period;
+
+  for (let i = period; i < values.length; i++) {
+    result =
+      (values[i] - result) * multiplier + result;
+  }
+
+  return result;
+}
+
+function rsi(values, period = 14) {
+  if (values.length <= period) return null;
+
+  let gains = 0;
+  let losses = 0;
+
+  for (let i = 1; i <= period; i++) {
+    const change = values[i] - values[i - 1];
+    gains += Math.max(change, 0);
+    losses += Math.max(-change, 0);
+  }
+
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+
+  for (let i = period + 1; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+
+    avgGain =
+      (avgGain * (period - 1) + Math.max(change, 0)) /
+      period;
+
+    avgLoss =
+      (avgLoss * (period - 1) + Math.max(-change, 0)) /
+      period;
+  }
+
+  if (avgLoss === 0) return 100;
+
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+function atr(bars, period = 14) {
+  if (bars.length <= period) return null;
+
+  const ranges = [];
+
+  for (let i = 1; i < bars.length; i++) {
+    const current = bars[i];
+    const previous = bars[i - 1];
+
+    ranges.push(
+      Math.max(
+        current.high - current.low,
+        Math.abs(current.high - previous.close),
+        Math.abs(current.low - previous.close)
+      )
+    );
+  }
+
+  let value =
+    ranges.slice(0, period).reduce((a, b) => a + b, 0) /
+    period;
+
+  for (let i = period; i < ranges.length; i++) {
+    value =
+      (value * (period - 1) + ranges[i]) / period;
+  }
+
+  return value;
+}
+
+async function getSignal() {
+  const [bars5, bars15] = await Promise.all([
+    getBars("5M"),
+    getBars("15M")
+  ]);
+
+  if (bars5.length < 30 || bars15.length < 30) {
+    throw new Error("Not enough closed candles yet");
+  }
+
+  const closes5 = bars5.map(bar => bar.close);
+  const closes15 = bars15.map(bar => bar.close);
+
+  const currentRSI = rsi(closes5, 14);
+  const previousRSI = rsi(closes5.slice(0, -1), 14);
+  const currentATR = atr(bars5, 14);
+  const trendEMA = ema(closes15, 20);
+
+  const latestPrice = closes5[closes5.length - 1];
+  const trendPrice = closes15[closes15.length - 1];
+
+  if (
+    currentRSI === null ||
+    previousRSI === null ||
+    currentATR === null ||
+    trendEMA === null
+  ) {
+    throw new Error("Indicator calculation incomplete");
+  }
+
+  const trend =
+    trendPrice > trendEMA ? "BULLISH" :
+    trendPrice < trendEMA ? "BEARISH" : "NEUTRAL";
+
+  let signal = "WAIT";
+
+  if (
+    trend === "BULLISH" &&
+    previousRSI <= 55 &&
+    currentRSI > 55
+  ) {
+    signal = "BUY";
+  }
+
+  if (
+    trend === "BEARISH" &&
+    previousRSI >= 45 &&
+    currentRSI < 45
+  ) {
+    signal = "SELL";
+  }
+
+  return {
+    symbol: SYMBOL,
+    signal,
+    trend,
+    price: latestPrice,
+    rsi: Number(currentRSI.toFixed(2)),
+    atr: Number(currentATR.toFixed(4)),
+    timeframe: "M15 trend / M5 entry",
+    updated: new Date().toISOString(),
+    execution: "MANUAL APPROVAL ONLY",
+    candles: {
+      M5: bars5.length,
+      M15: bars15.length
+    }
+  };
+}
+
+app.get("/api/signal", async (req, res) => {
+  try {
+    const result = await getSignal();
+    res.json({ connected: true, ...result });
+  } catch (error) {
+    res.status(503).json({
+      connected: false,
+      signal: "WAIT",
+      error: error.message
+    });
+  }
+});
 
 app.get("/", (req, res) => {
-  res.send(`
-<!DOCTYPE html>
+  res.send(`<!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PrimeXBT Universal Pro</title>
 <style>
-body{background:#101827;color:white;font-family:Arial;padding:15px}
-h2{color:#42d6a4}
-.card{background:#1c293b;padding:15px;margin:12px 0;border-radius:12px}
-select,button{padding:12px;border-radius:7px;border:0;margin:5px}
-button{background:#16a878;color:white;font-weight:bold}
-small{color:#aab8ca}
+body{font-family:Arial;background:#101827;color:white;padding:18px}
+.card{background:#1d293b;padding:17px;border-radius:12px;margin:12px 0}
+h2{color:#55c9ff}
+.big{font-size:32px;font-weight:bold}
+button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
+.buy{background:#19b878;color:white}
+.reject{background:#d94b4b;color:white}
+.small{color:#aebbd0}
 </style>
 </head>
 <body>
 <h2>PRIMEXBT UNIVERSAL PRO</h2>
-<p>Signal + Manual Approval Dashboard</p>
+<p class="small">Signal + Manual Approval Dashboard</p>
 
 <div class="card">
-<b>Connection status</b>
-<p id="status">Waiting for verified market data</p>
+<div>Connection status</div>
+<div id="connection">Checking market data...</div>
 </div>
 
 <div class="card">
-<b>Select instrument</b><br>
-<select id="symbol">
-${instruments.map(x=>'<option>'+x+'</option>').join("")}
-</select>
+<div>Instrument</div>
+<div class="big" id="symbol">BTC/USD</div>
+<div>Latest closed candle price: <span id="price">--</span></div>
 </div>
 
 <div class="card">
-<b>Trading settings</b>
-<p>Trend timeframe: M15</p>
-<p>Entry timeframe: M5</p>
-<p>RSI: 14</p>
-<p>ATR: 14</p>
-<p>Execution: Manual approval only</p>
+<div>M15 Trend</div>
+<div class="big" id="trend">--</div>
+<div>M5 RSI 14: <span id="rsi">--</span></div>
+<div>M5 ATR 14: <span id="atr">--</span></div>
 </div>
 
 <div class="card">
-<b>Signal panel</b>
-<h2 id="signal">WAIT</h2>
-<p id="details">No verified market data available.</p>
-<button onclick="approve()">Approve signal</button>
-<button onclick="reject()">Reject signal</button>
-<p id="approval">No signal approved.</p>
+<div>Trading signal</div>
+<div class="big" id="signal">WAIT</div>
+<div class="small" id="message">Waiting for verified market data</div>
 </div>
 
 <div class="card">
-<b>Risk management</b>
-<p>Suggested risk per trade: 1%</p>
-<p>Stop loss: To be calculated from verified ATR</p>
-<p>Automatic execution: DISABLED</p>
+<b>Manual approval only</b>
+<p class="small">These buttons record your decision on this screen only. They do not place trades.</p>
+<button class="buy" onclick="decision('APPROVED')">Approve signal</button>
+<button class="reject" onclick="decision('REJECTED')">Reject signal</button>
+<div id="decision">No decision recorded</div>
 </div>
 
-<div class="card">
-<b>Watchlist</b>
-${instruments.map(x=>'<p>'+x+' — Awaiting market data</p>').join("")}
-</div>
+<p class="small">RSI 14 | ATR 14 | M15 trend | M5 entries</p>
+<p class="small">No automatic trading. Demo testing only.</p>
+<p class="small" id="updated">Not updated yet</p>
 
 <script>
-function approve(){
-document.getElementById("approval").innerText =
-"Manual approval recorded locally. No trade was placed.";
+async function refresh(){
+  try{
+    const response=await fetch('/api/signal');
+    const data=await response.json();
+
+    if(!data.connected){
+      document.getElementById('connection').textContent='Waiting: '+data.error;
+      document.getElementById('signal').textContent='WAIT';
+      return;
+    }
+
+    document.getElementById('connection').textContent='Connected to public candle data';
+    document.getElementById('symbol').textContent=data.symbol;
+    document.getElementById('price').textContent=data.price;
+    document.getElementById('trend').textContent=data.trend;
+    document.getElementById('rsi').textContent=data.rsi;
+    document.getElementById('atr').textContent=data.atr;
+    document.getElementById('signal').textContent=data.signal;
+    document.getElementById('message').textContent=
+      'M5 candles: '+data.candles.M5+
+      ' | M15 candles: '+data.candles.M15;
+    document.getElementById('updated').textContent=
+      'Updated: '+new Date(data.updated).toLocaleString();
+  }catch(error){
+    document.getElementById('connection').textContent='Connection error';
+  }
 }
-function reject(){
-document.getElementById("approval").innerText =
-"Signal rejected locally. No trade was placed.";
+
+function decision(value){
+  document.getElementById('decision').textContent=
+    'Manual decision: '+value+' (no trade placed)';
 }
+
+refresh();
+setInterval(refresh,60000);
 </script>
 </body>
-</html>
-`);
-});
-
-app.get("/health", (req,res) => {
-  res.json({status:"running",bot:"PrimeXBT Universal Pro"});
+</html>`);
 });
 
 app.listen(PORT, () => {
