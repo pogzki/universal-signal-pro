@@ -35,11 +35,12 @@ app.get("/api/primexbt/account", async (req, res) => {
     const secret = process.env.PRIMEXBT_API_SECRET;
 
     if (!key || !secret) {
-      return res.status(503).json({
+           return res.status(503).json({
         connected: false,
-        message: "API credentials not configured"
+        hasApiKey: Boolean(key),
+        hasApiSecret: Boolean(secret),
+        message: "API credentials check"
       });
-    }
 
     const path = "/v3/trading/metrics";
     const timestamp = Date.now().toString();
