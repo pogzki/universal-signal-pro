@@ -41,6 +41,7 @@ app.get("/api/primexbt/account", async (req, res) => {
         hasApiSecret: Boolean(secret),
         message: "API credentials check"
       });
+}
 
     const path = "/v3/trading/metrics";
     const timestamp = Date.now().toString();
