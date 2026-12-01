@@ -1,7 +1,79 @@
 
 const express = require("express");
+const crypto = require("crypto");
 
 const app = express();
+function primeXBTSignature(method, path, query, timestamp, body, secret) {
+  const bodyHash = crypto.createHash("sha256")
+    .update(body || "")
+    .digest("hex");
+
+  const message = [
+    method,
+    path,
+    query,
+    timestamp,
+    bodyHash
+  ].join("\n");
+
+  const privateKey = crypto.createPrivateKey({
+    key: Buffer.from(secret, "base64"),
+    format: "der",
+    type: "pkcs8"
+  });
+
+  return crypto.sign(
+    null,
+    Buffer.from(message),
+    privateKey
+  ).toString("base64");
+}
+
+app.get("/api/primexbt/account", async (req, res) => {
+  try {
+    const key = process.env.PRIMEXBT_API_KEY;
+    const secret = process.env.PRIMEXBT_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({
+        connected: false,
+        message: "API credentials not configured"
+      });
+    }
+
+    const path = "/v3/trading/metrics";
+    const timestamp = Date.now().toString();
+
+    const signature = primeXBTSignature(
+      "GET", path, "", timestamp, "", secret
+    );
+
+    const response = await fetch(
+      "https://api.primexbt.com" + path,
+      {
+        method: "GET",
+        headers: {
+          "X-API-KEY": key,
+          "X-API-TIMESTAMP": timestamp,
+          "X-API-SIGNATURE": signature
+        }
+      }
+    );
+
+    const data = await response.json();
+
+    res.status(response.status).json({
+      connected: response.ok,
+      data: response.ok ? data : undefined,
+      error: response.ok ? undefined : data
+    });
+  } catch (error) {
+    res.status(500).json({
+      connected: false,
+      message: "Read-only API request failed"
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
