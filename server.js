@@ -380,7 +380,7 @@ function decision(value){
 }
 
 refresh();
-setInterval(refresh,60000);
+setInterval(refresh,30000);
 </script>
 </body>
 </html>`);
