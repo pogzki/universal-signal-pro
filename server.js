@@ -34,6 +34,7 @@ app.get("/api/primexbt/account", async (req, res) => {
     const key = process.env.PRIMEXBT_API_KEY;
     const secret = process.env.PRIMEXBT_API_SECRET;
 
+console.log("API secret loaded:", Boolean(secret));
     if (!key || !secret) {
            return res.status(503).json({
         connected: false,
