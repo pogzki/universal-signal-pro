@@ -385,7 +385,53 @@ setInterval(refresh,30000);
 </body>
 </html>`);
 });
+app.get("/api/primexbt/demo-account", async (req, res) => {
+  try {
+    const key = process.env.PRIMEXBT_DEMO_API_KEY;
+    const secret = process.env.PRIMEXBT_DEMO_API_SECRET;
 
+    if (!key || !secret) {
+      return res.status(503).json({
+        connected: false,
+        message: "Demo credentials missing"
+      });
+    }
+
+    const path = "/v3/trading/metrics";
+    const timestamp = Date.now().toString();
+
+    const signature = primeXBTSignature(
+      "GET", path, "", timestamp, "", secret
+    );
+
+    const response = await fetch(
+      "https://api.primexbt.com" + path,
+      {
+        method: "GET",
+        headers: {
+          "X-API-KEY": key,
+          "X-API-TIMESTAMP": timestamp,
+          "X-API-SIGNATURE": signature
+        }
+      }
+    );
+
+    const data = await response.json();
+
+    res.status(response.status).json({
+      connected: response.ok,
+      type: data.type || "UNKNOWN",
+      server: data.server || "UNKNOWN",
+      realMoney: data.realMoney
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      connected: false,
+      message: "Demo connection check failed"
+    });
+  }
+});
 app.listen(PORT, () => {
   console.log("PrimeXBT Universal Pro running on port " + PORT);
 });
