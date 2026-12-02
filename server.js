@@ -32,8 +32,8 @@ function primeXBTSignature(method, path, query, timestamp, body, secret) {
 app.get("/api/primexbt/account", async (req, res) => {
   try {
     
-const key = process.env.PRIMEXBT_READ_API_KEY;
-const secret = process.env.PRIMEXBT_READ_API_SECRET;
+const key = process.env.PRIMEXBT_API_KEY;
+const secret = process.env.PRIMEXBT_API_SECRET;
 console.log("API secret loaded:", Boolean(secret));
     if (!key || !secret) {
            return res.status(503).json({
