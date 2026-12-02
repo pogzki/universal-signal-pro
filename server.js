@@ -89,9 +89,9 @@ const INTERVALS = {
   "15M": 15 * 60 * 1000
 };
 
-async function getBars(barSize) {
+async function getBars(barSize, symbol = SYMBOL) {
   const params = new URLSearchParams({
-    symbol: SYMBOL,
+    symbol: symbol,
     barSize,
     limit: "200"
   });
@@ -206,10 +206,10 @@ function atr(bars, period = 14) {
   return value;
 }
 
-async function getSignal() {
+async function getSignal(symbol = SYMBOL) {
   const [bars5, bars15] = await Promise.all([
-    getBars("5M"),
-    getBars("15M")
+    getBars("5M", symbol),
+getBars("15M", symbol)
   ]);
 
   if (bars5.length < 30 || bars15.length < 30) {
@@ -259,7 +259,7 @@ async function getSignal() {
   }
 
   return {
-    symbol: SYMBOL,
+    symbol: symbol,
     signal,
     trend,
     price: latestPrice,
@@ -277,7 +277,8 @@ async function getSignal() {
 
 app.get("/api/signal", async (req, res) => {
   try {
-    const result = await getSignal();
+    const symbol = req.query.symbol || SYMBOL;
+const result = await getSignal(symbol);
     res.json({ connected: true, ...result });
   } catch (error) {
     res.status(503).json({
