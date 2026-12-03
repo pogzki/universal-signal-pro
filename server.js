@@ -209,7 +209,7 @@ function atr(bars, period = 14) {
 async function getSignal(symbol = SYMBOL) {
   const [bars5, bars15] = await Promise.all([
     getBars("5M", symbol),
-getBars("15M", symbol)
+    getBars("15M", symbol)
   ]);
 
   if (bars5.length < 30 || bars15.length < 30) {
@@ -231,7 +231,9 @@ getBars("15M", symbol)
     currentRSI === null ||
     previousRSI === null ||
     currentATR === null ||
-    trendEMA === null
+    trendEMA === null ||
+    !Number.isFinite(currentATR) ||
+    currentATR <= 0
   ) {
     throw new Error("Indicator calculation incomplete");
   }
@@ -241,30 +243,41 @@ getBars("15M", symbol)
     trendPrice < trendEMA ? "BEARISH" : "NEUTRAL";
 
   let signal = "WAIT";
+  let entry = null;
+  let stopLoss = null;
+  let takeProfit = null;
 
-  if (
-    trend === "BULLISH" &&
-    previousRSI <= 55 &&
-    currentRSI > 55
-  ) {
+  const volatilityOK = currentATR / latestPrice >= 0.0005;
+
+  if (volatilityOK && trend === "BULLISH" &&
+      previousRSI <= 55 && currentRSI > 55) {
     signal = "BUY";
+    entry = latestPrice;
+    stopLoss = entry - (currentATR * 1.5);
+    takeProfit = entry + (currentATR * 2);
   }
 
-  if (
-    trend === "BEARISH" &&
-    previousRSI >= 45 &&
-    currentRSI < 45
-  ) {
+  if (volatilityOK && trend === "BEARISH" &&
+      previousRSI >= 45 && currentRSI < 45) {
     signal = "SELL";
+    entry = latestPrice;
+    stopLoss = entry + (currentATR * 1.5);
+    takeProfit = entry - (currentATR * 2);
   }
+
+  const decimals = 2;
 
   return {
-    symbol: symbol,
+    symbol,
     signal,
     trend,
     price: latestPrice,
     rsi: Number(currentRSI.toFixed(2)),
     atr: Number(currentATR.toFixed(4)),
+    entry: entry === null ? null : Number(entry.toFixed(decimals)),
+    stopLoss: stopLoss === null ? null : Number(stopLoss.toFixed(decimals)),
+    takeProfit: takeProfit === null ? null : Number(takeProfit.toFixed(decimals)),
+    riskReward: "1:1.33",
     timeframe: "M15 trend / M5 entry",
     updated: new Date().toISOString(),
     execution: "MANUAL APPROVAL ONLY",
@@ -274,6 +287,7 @@ getBars("15M", symbol)
     }
   };
 }
+
 
 app.get("/api/signal", async (req, res) => {
   try {
