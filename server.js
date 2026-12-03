@@ -378,7 +378,9 @@ async function refresh(){
     document.getElementById('trend').textContent=data.trend;
     document.getElementById('rsi').textContent=data.rsi;
     document.getElementById('atr').textContent=data.atr;
-    document.getElementById('signal').textContent=data.signal;
+      document.getElementById('entry').textContent=data.entry ?? '--';
+    document.getElementById('sl').textContent=data.stopLoss ?? '--';
+    document.getElementById('tp').textContent=data.takeProfit ?? '--';  document.getElementById('signal').textContent=data.signal;
     document.getElementById('message').textContent=
       'M5 candles: '+data.candles.M5+
       ' | M15 candles: '+data.candles.M15;
