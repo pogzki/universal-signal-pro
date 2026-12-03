@@ -312,7 +312,7 @@ app.get("/", (req, res) => {
 <style>
 body{font-family:Arial;background:#101827;color:white;padding:18px}
 .card{background:#1d293b;padding:17px;border-radius:12px;margin:12px 0}
-h2{color:#55c9ff}
+h2{color:#55c9ff} in
 .big{font-size:32px;font-weight:bold}
 button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
 .buy{background:#19b878;color:white}
@@ -362,52 +362,50 @@ button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
 
 <script>
 
-async function refresh(){
-  try{
+function setText(id, value) {
+  const element = document.getElementById(id);
+  if (element) element.textContent = value;
+}
+
+async function refresh() {
+  try {
     const response = await fetch('/api/signal');
     const data = await response.json();
 
-    if(!response.ok || !data.connected){
-      document.getElementById('connection').textContent =
-        'Connection error: ' + (data.error || 'Signal unavailable');
-      document.getElementById('signal').textContent = 'WAIT';
+    if (!response.ok || !data.connected) {
+      setText('connection', 'Connection error: ' + (data.error || 'Signal unavailable'));
+      setText('signal', 'WAIT');
       return;
     }
 
-    document.getElementById('connection').textContent =
-      'Connected - DEMO';
+    setText('connection', 'Connected - DEMO');
+    setText('symbol', data.symbol);
+    setText('price', data.price);
+    setText('trend', data.trend);
+    setText('rsi', data.rsi);
+    setText('atr', data.atr);
+    setText('entry', data.entry ?? '--');
+    setText('sl', data.stopLoss ?? '--');
+    setText('tp', data.takeProfit ?? '--');
+    setText('signal', data.signal);
 
-    document.getElementById('symbol').textContent = data.symbol;
-    document.getElementById('price').textContent = data.price;
-    document.getElementById('trend').textContent = data.trend;
-    document.getElementById('rsi').textContent = data.rsi;
-    document.getElementById('atr').textContent = data.atr;
-    document.getElementById('entry').textContent = data.entry ?? '--';
-    document.getElementById('sl').textContent = data.stopLoss ?? '--';
-    document.getElementById('tp').textContent = data.takeProfit ?? '--';
-    document.getElementById('signal').textContent = data.signal;
-
-    document.getElementById('message').textContent =
+    setText('message',
       'M5 candles: ' + data.candles.M5 +
-      ' | M15 candles: ' + data.candles.M15;
+      ' | M15 candles: ' + data.candles.M15
+    );
 
-    document.getElementById('updated').textContent =
-      'Updated: ' + new Date(data.updated).toLocaleString();
+    setText('updated',
+      'Updated: ' + new Date(data.updated).toLocaleString()
+    );
 
-  }catch(error){
-    document.getElementById('connection').textContent =
-      'Connection error: ' + error.message;
+  } catch (error) {
+    setText('connection', 'Connection error: ' + error.message);
   }
 }
 
-
-function decision(value){
-  document.getElementById('decision').textContent=
-    'Manual decision: '+value+' (no trade placed)';
-}
-
 refresh();
-setInterval(refresh,30000);
+setInterval(refresh, 30000);
+
 </script>
 </body>
 </html>`);
