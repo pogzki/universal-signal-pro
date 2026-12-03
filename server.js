@@ -433,6 +433,64 @@ app.get("/api/primexbt/demo-account", async (req, res) => {
     });
   }
 });
+
+app.get("/api/primexbt/demo-preview", async (req, res) => {
+  try {
+    const key = process.env.PRIMEXBT_DEMO_API_KEY;
+    const secret = process.env.PRIMEXBT_DEMO_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({
+        connected: false,
+        message: "Demo credentials missing"
+      });
+    }
+
+    const path = "/v3/trading/orders/market/impact";
+    const timestamp = Date.now().toString();
+
+    const payload = JSON.stringify({
+      symbol: "BTC/USD",
+      side: "BUY",
+      qty: 0.001
+    });
+
+    const signature = primeXBTSignature(
+      "POST", path, "", timestamp, payload, secret
+    );
+
+    const response = await fetch(
+      "https://api.primexbt.com" + path,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-KEY": key,
+          "X-API-TIMESTAMP": timestamp,
+          "X-API-SIGNATURE": signature
+        },
+        body: payload
+      }
+    );
+
+    const data = await response.json();
+
+    res.status(response.status).json({
+      connected: response.ok,
+      mode: "DEMO PREVIEW ONLY",
+      orderPlaced: false,
+      preview: data
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      connected: false,
+      orderPlaced: false,
+      message: error.message
+    });
+  }
+});
+
 app.listen(PORT, () => {
   console.log("PrimeXBT Universal Pro running on port " + PORT);
 });
