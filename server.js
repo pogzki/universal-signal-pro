@@ -361,35 +361,45 @@ button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
 <p class="small" id="updated">Not updated yet</p>
 
 <script>
+
 async function refresh(){
   try{
-    const response=await fetch('/api/signal');
-    const data=await response.json();
+    const response = await fetch('/api/signal');
+    const data = await response.json();
 
-    if(!data.connected){
-      document.getElementById('connection').textContent='Waiting: '+data.error;
-      document.getElementById('signal').textContent='WAIT';
+    if(!response.ok || !data.connected){
+      document.getElementById('connection').textContent =
+        'Connection error: ' + (data.error || 'Signal unavailable');
+      document.getElementById('signal').textContent = 'WAIT';
       return;
     }
 
-    document.getElementById('connection').textContent='Connected to public candle data';
-    document.getElementById('symbol').textContent=data.symbol;
-    document.getElementById('price').textContent=data.price;
-    document.getElementById('trend').textContent=data.trend;
-    document.getElementById('rsi').textContent=data.rsi;
-    document.getElementById('atr').textContent=data.atr;
-      document.getElementById('entry').textContent=data.entry ?? '--';
-    document.getElementById('sl').textContent=data.stopLoss ?? '--';
-    document.getElementById('tp').textContent=data.takeProfit ?? '--';  document.getElementById('signal').textContent=data.signal;
-    document.getElementById('message').textContent=
-      'M5 candles: '+data.candles.M5+
-      ' | M15 candles: '+data.candles.M15;
-    document.getElementById('updated').textContent=
-      'Updated: '+new Date(data.updated).toLocaleString();
+    document.getElementById('connection').textContent =
+      'Connected - DEMO';
+
+    document.getElementById('symbol').textContent = data.symbol;
+    document.getElementById('price').textContent = data.price;
+    document.getElementById('trend').textContent = data.trend;
+    document.getElementById('rsi').textContent = data.rsi;
+    document.getElementById('atr').textContent = data.atr;
+    document.getElementById('entry').textContent = data.entry ?? '--';
+    document.getElementById('sl').textContent = data.stopLoss ?? '--';
+    document.getElementById('tp').textContent = data.takeProfit ?? '--';
+    document.getElementById('signal').textContent = data.signal;
+
+    document.getElementById('message').textContent =
+      'M5 candles: ' + data.candles.M5 +
+      ' | M15 candles: ' + data.candles.M15;
+
+    document.getElementById('updated').textContent =
+      'Updated: ' + new Date(data.updated).toLocaleString();
+
   }catch(error){
-    document.getElementById('connection').textContent='Connection error';
+    document.getElementById('connection').textContent =
+      'Connection error: ' + error.message;
   }
 }
+
 
 function decision(value){
   document.getElementById('decision').textContent=
