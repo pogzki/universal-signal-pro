@@ -133,8 +133,7 @@ const PORT = process.env.PORT || 3000;
 app.use(express.json());
 
 const API = "https://api.primexbt.com";
-const SYMBOL = process.env.PRIMEXBT_SYMBOL || "BTC/USD";
-const SYMBOLS = [
+const SYMBOL = process.env.PRIMEXBT_SYMBOL 
   "BTC/USD",
   "ETH/USD",
   "XAU/USD",
@@ -142,11 +141,7 @@ const SYMBOLS = [
   "GBP/USD",
   "USD/JPY",
   "AUD/USD",
-  "XAG/USD",
-  "US30",
-  "NAS100",
-  "USOIL",
-  "SPX500"
+  "XAG/USD"
 ];
 const INTERVALS = {
   "5M": 5 * 60 * 1000,
