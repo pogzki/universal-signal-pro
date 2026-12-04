@@ -3,6 +3,11 @@ const express = require("express");
 const crypto = require("crypto");
 
 const app = express();
+const TICKATLAS_API_KEY = process.env.TICKATLAS_API_KEY;
+const NEWS_MODE = process.env.NEWS_MODE || "SAFE";
+
+const NEWS_BLOCK_MINUTES_BEFORE = 15;
+const NEWS_BLOCK_MINUTES_AFTER = 15;
 function primeXBTSignature(method, path, query, timestamp, body, secret) {
   const bodyHash = crypto.createHash("sha256")
     .update(body || "")
