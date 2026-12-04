@@ -8,6 +8,52 @@ const NEWS_MODE = process.env.NEWS_MODE || "SAFE";
 
 const NEWS_BLOCK_MINUTES_BEFORE = 15;
 const NEWS_BLOCK_MINUTES_AFTER = 15;
+
+app.get("/api/news-test", async (req, res) => {
+  if (!TICKATLAS_API_KEY) {
+    return res.status(503).json({
+      ok: false,
+      message: "TickAtlas API key missing"
+    });
+  }
+
+  try {
+    const response = await fetch(
+      "https://tickatlas.com/v1/calendar?impact=high&next_hours=72&limit=100",
+      {
+        headers: {
+          "X-API-Key": TICKATLAS_API_KEY
+        }
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        ok: false,
+        status: response.status,
+        error: result.error?.code || "API request failed"
+      });
+    }
+
+    const events = result.data?.events || [];
+
+    return res.json({
+      ok: true,
+      message: "TickAtlas connected",
+      eventCount: events.length,
+      events: events.slice(0, 5)
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      message: "TickAtlas connection failed"
+    });
+  }
+});
+
 function primeXBTSignature(method, path, query, timestamp, body, secret) {
   const bodyHash = crypto.createHash("sha256")
     .update(body || "")
