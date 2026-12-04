@@ -394,7 +394,21 @@ button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
 </div>
 
 <div class="card">
-<div>Instrument</div>
+<div>Instrument Selector</div>
+<select id="instrument" onchange="changeInstrument()" style="padding:12px;width:100%;margin:10px 0;border-radius:8px">
+<option value="BTC/USD">BTC/USD</option>
+<option value="ETH/USD">ETH/USD</option>
+<option value="XAU/USD">XAU/USD</option>
+<option value="EUR/USD">EUR/USD</option>
+<option value="GBP/USD">GBP/USD</option>
+<option value="USD/JPY">USD/JPY</option>
+<option value="AUD/USD">AUD/USD</option>
+<option value="XAG/USD">XAG/USD</option>
+<option value="US30">US30</option>
+<option value="NAS100">NAS100</option>
+<option value="USOIL">USOIL</option>
+<option value="SPX500">SPX500</option>
+</select>
 <div class="big" id="symbol">BTC/USD</div>
 <div>Latest closed candle price: <span id="price">--</span></div>
 </div>
@@ -433,7 +447,8 @@ function setText(id, value) {
 
 async function refresh() {
   try {
-    const response = await fetch('/api/signal');
+    const selectedSymbol = document.getElementById('instrument').value;
+const response = await fetch('/api/signal?symbol=' + encodeURIComponent(selectedSymbol));
     const data = await response.json();
 
     if (!response.ok || !data.connected) {
@@ -466,7 +481,18 @@ async function refresh() {
     setText('connection', 'Connection error: ' + error.message);
   }
 }
+function changeInstrument() {
+  const selectedSymbol = document.getElementById('instrument').value;
 
+  setText('symbol', selectedSymbol);
+  setText('connection', 'Loading ' + selectedSymbol + ' market data...');
+  setText('signal', 'WAIT');
+
+  refresh();
+}
+
+refresh();
+setInterval(refresh, 30000);
 refresh();
 setInterval(refresh, 30000);
 
