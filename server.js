@@ -164,11 +164,13 @@ async function getBars(barSize, symbol = SYMBOL) {
     `${API}/v3/trading/bars?${params.toString()}`
   );
 
-  if (!response.ok) {
-    throw new Error(
-      `PrimeXBT Bars ${barSize}: HTTP ${response.status}`
-    );
-  }
+if (!response.ok) {
+  const errorText = await response.text();
+
+  throw new Error(
+    `PrimeXBT Bars ${barSize}: HTTP ${response.status} - ${errorText}`
+  );
+}
 
   const data = await response.json();
 
