@@ -489,9 +489,7 @@ button{padding:13px;margin:5px;border:0;border-radius:8px;font-weight:bold}
 <option value="AUD/USD">AUD/USD</option>
 <option value="XAG/USD">XAG/USD</option>
 <option value="US30">US30</option>
-<option value="NAS100">NAS100</option>
-<option value="USOIL">USOIL</option>
-<option value="SPX500">SPX500</option>
+
 </select>
 <div class="big" id="symbol">BTC/USD</div>
 <div>Latest closed candle price: <span id="price">--</span></div>
