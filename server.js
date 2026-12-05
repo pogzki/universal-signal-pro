@@ -275,6 +275,14 @@ function atr(bars, period = 14) {
 }
 
 async function checkHighImpactNews(symbol) {
+
+  if (process.env.NEWS_TEST_MODE === "true") {
+    return {
+      blocked: true,
+      reason: "SIMULATED HIGH-IMPACT NEWS TEST"
+    };
+  }
+
   if (!TICKATLAS_API_KEY) {
     return {
       blocked: true,
