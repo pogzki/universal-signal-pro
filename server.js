@@ -279,15 +279,19 @@ async function checkHighImpactNews(symbol) {
     return { blocked: true, reason: "NEWS API KEY MISSING" };
   }
 
-  const currencyMap = {
-    "BTC/USD": ["USD"],
-    "ETH/USD": ["USD"],
-    "XAU/USD": ["USD"],
-    "EUR/USD": ["EUR", "USD"],
-    "GBP/USD": ["GBP", "USD"],
-    "USD/JPY": ["USD", "JPY"],
-    "AUD/USD": ["AUD", "USD"]
-  };
+  
+const currencyMap = {
+  "BTC/USD": ["USD"],
+  "ETH/USD": ["USD"],
+  "XAU/USD": ["USD"],
+  "XAG/USD": ["USD"],
+  "EUR/USD": ["EUR", "USD"],
+  "GBP/USD": ["GBP", "USD"],
+  "USD/JPY": ["USD", "JPY"],
+  "AUD/USD": ["AUD", "USD"],
+  "US30": ["USD"]
+};
+
 
   const currencies = currencyMap[symbol] || [];
 
