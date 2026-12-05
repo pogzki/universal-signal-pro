@@ -388,16 +388,17 @@ async function getSignal(symbol = SYMBOL) {
   const newsCheck = await checkHighImpactNews(symbol);
 
   if (newsCheck.blocked) {
-    return {
-      symbol,
-      signal: "WAIT",
-      trend: "NEWS BLOCKED",
-      reason: newsCheck.reason,
-      newsBlocked: true,
-      execution: "MANUAL APPROVAL ONLY",
-      updated: new Date().toISOString()
-    };
-  }
+  return {
+    symbol,
+    signal: "WAIT",
+    trend: "NEWS BLOCKED",
+    reason: newsCheck.reason,
+    newsBlocked: true,
+    execution: "MANUAL APPROVAL ONLY",
+    candles: { M5: 0, M15: 0 },
+    updated: new Date().toISOString()
+  };
+}
 
   const [bars5, bars15] = await Promise.all([
     getBars("5M", symbol),
