@@ -276,28 +276,36 @@ function atr(bars, period = 14) {
 
 async function checkHighImpactNews(symbol) {
   if (!TICKATLAS_API_KEY) {
-    return { blocked: true, reason: "NEWS API KEY MISSING" };
+    return {
+      blocked: true,
+      reason: "NEWS API KEY MISSING"
+    };
   }
 
-  
-const currencyMap = {
-  "BTC/USD": ["USD"],
-  "ETH/USD": ["USD"],
-  "XAU/USD": ["USD"],
-  "XAG/USD": ["USD"],
-  "EUR/USD": ["EUR", "USD"],
-  "GBP/USD": ["GBP", "USD"],
-  "USD/JPY": ["USD", "JPY"],
-  "AUD/USD": ["AUD", "USD"],
-  "US30": ["USD"]
-};
-
+  const currencyMap = {
+    "BTC/USD": ["USD"],
+    "ETH/USD": ["USD"],
+    "XAU/USD": ["USD"],
+    "XAG/USD": ["USD"],
+    "EUR/USD": ["EUR", "USD"],
+    "GBP/USD": ["GBP", "USD"],
+    "USD/JPY": ["USD", "JPY"],
+    "AUD/USD": ["AUD", "USD"],
+    "US30": ["USD"]
+  };
 
   const currencies = currencyMap[symbol] || [];
 
+  if (currencies.length === 0) {
+    return {
+      blocked: true,
+      reason: "UNSUPPORTED NEWS CURRENCY MAP"
+    };
+  }
+
   try {
     const response = await fetch(
-      "https://tickatlas.com/v1/calendar?impact=high&next_hours=72&limit=100",
+      "https://tickatlas.com/v1/calendar?impact=high&prev_hours=1&next_hours=72&limit=500",
       {
         headers: {
           "X-API-Key": TICKATLAS_API_KEY
@@ -306,30 +314,64 @@ const currencyMap = {
     );
 
     if (!response.ok) {
-      return { blocked: true, reason: "NEWS API ERROR" };
+      return {
+        blocked: true,
+        reason: "NEWS API ERROR"
+      };
     }
 
     const result = await response.json();
-    const events = result.data?.events || [];
+
+    const events = result.data?.events;
+
+    if (!Array.isArray(events)) {
+      return {
+        blocked: true,
+        reason: "INVALID NEWS DATA"
+      };
+    }
+
     const now = Date.now();
 
     const activeEvent = events.find(event => {
-      if (!currencies.includes(event.currency)) return false;
+      if (!currencies.includes(
+        String(event.currency || "").toUpperCase()
+      )) {
+        return false;
+      }
+
+      if (
+        String(event.impact || "").toLowerCase() !== "high"
+      ) {
+        return false;
+      }
 
       const eventTime = new Date(event.datetime).getTime();
+
+      if (!Number.isFinite(eventTime)) {
+        return true;
+      }
+
       const difference = (eventTime - now) / 60000;
 
-      return difference >= -NEWS_BLOCK_MINUTES_AFTER &&
-             difference <= NEWS_BLOCK_MINUTES_BEFORE;
+      return (
+        difference >= -NEWS_BLOCK_MINUTES_AFTER &&
+        difference <= NEWS_BLOCK_MINUTES_BEFORE
+      );
     });
 
     return {
       blocked: Boolean(activeEvent),
-      reason: activeEvent ? activeEvent.event : null
+      reason: activeEvent
+        ? activeEvent.event
+        : null
     };
 
   } catch (error) {
-    return { blocked: true, reason: "NEWS CHECK FAILED" };
+    return {
+      blocked: true,
+      reason: "NEWS CHECK FAILED"
+    };
   }
 }
 
