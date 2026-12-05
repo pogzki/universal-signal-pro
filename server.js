@@ -30,7 +30,6 @@ const EMA_PERIOD = 200;
 const decisions = [];
 const paperTrades = [];
 const lastPaperSignal = new Map();
-const lastProcessedBar = new Map();
 
 function validSymbol(s) {
   return SYMBOLS.includes(String(s || ''));
@@ -53,7 +52,15 @@ function normalizeBar(b) {
     return null;
   }
 
-  if (high < low || open <= 0 || close <= 0) return null;
+  if (
+    high < low ||
+    open <= 0 ||
+    close <= 0 ||
+    high < open ||
+    high < close ||
+    low > open ||
+    low > close
+  ) return null;
 
   return { time, open, high, low, close };
 }
@@ -102,6 +109,8 @@ async function getBars(barSize, symbol, limit = 300) {
 
   return unique;
 }
+
+/* INDICATORS */
 
 function ema(values, period) {
   if (!Array.isArray(values) || values.length < period) return null;
@@ -172,6 +181,8 @@ function atr(bars, period = 14) {
 
   return v;
 }
+
+/* NEWS PROTECTION */
 
 const CURRENCY_MAP = {
   'BTC/USD': ['USD'],
@@ -263,14 +274,11 @@ async function checkHighImpactNews(symbol) {
   }
 }
 
-/* CONFIRMED SWING POINTS
-   Two candles to the right must have closed before a pivot is used.
-   This avoids using unconfirmed future pivots in the backtest.
-*/
+/* MARKET STRUCTURE */
+
 function findPivots(bars, endIndex = bars.length - 1, strength = 2) {
   const highs = [];
   const lows = [];
-
   const end = Math.min(endIndex, bars.length - 1);
 
   for (let i = strength; i <= end - strength; i++) {
@@ -300,7 +308,6 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
   const pivots = findPivots(bars, endIndex, 2);
   const highs = pivots.highs;
   const lows = pivots.lows;
-
   const last = bars[endIndex];
 
   if (!last || highs.length < 2 || lows.length < 2) {
@@ -339,18 +346,13 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
     last.close < l1.price ? 'BEARISH' :
     'NONE';
 
-  const previousTrend =
-    higherHigh && higherLow ? 'BULLISH' :
-    lowerHigh && lowerLow ? 'BEARISH' :
-    'UNKNOWN';
-
   let choch = 'NONE';
 
-  if (previousTrend === 'BULLISH' && last.close < l1.price) {
+  if (trend === 'BULLISH' && last.close < l1.price) {
     choch = 'BEARISH';
   }
 
-  if (previousTrend === 'BEARISH' && last.close > h1.price) {
+  if (trend === 'BEARISH' && last.close > h1.price) {
     choch = 'BULLISH';
   }
 
@@ -365,12 +367,6 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
   const equalLows =
     Math.abs(l1.price - l0.price) <= equalTolerance;
 
-  const sweepHigh =
-    last.high > h1.price && last.close < h1.price;
-
-  const sweepLow =
-    last.low < l1.price && last.close > l1.price;
-
   return {
     trend,
     bos,
@@ -383,12 +379,14 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
     lastLow: l1.price,
     equalHighs,
     equalLows,
-    sweepHigh,
-    sweepLow,
+    sweepHigh: last.high > h1.price && last.close < h1.price,
+    sweepLow: last.low < l1.price && last.close > l1.price,
     support: l1.price,
     resistance: h1.price
   };
 }
+
+/* CANDLE CONFIRMATION */
 
 function candleAnalysis(bars) {
   if (bars.length < 3) {
@@ -400,7 +398,6 @@ function candleAnalysis(bars) {
     };
   }
 
-  const a = bars[bars.length - 3];
   const p = bars[bars.length - 2];
   const c = bars[bars.length - 1];
 
@@ -431,11 +428,8 @@ function candleAnalysis(bars) {
     upperWick > lowerWick * 1.5 &&
     c.close < c.open;
 
-  const bullish =
-    bullishEngulfing || bullishRejection;
-
-  const bearish =
-    bearishEngulfing || bearishRejection;
+  const bullish = bullishEngulfing || bullishRejection;
+  const bearish = bearishEngulfing || bearishRejection;
 
   let pattern = 'NONE';
 
@@ -444,81 +438,117 @@ function candleAnalysis(bars) {
   else if (bullishRejection) pattern = 'BULLISH REJECTION';
   else if (bearishRejection) pattern = 'BEARISH REJECTION';
 
-  const averageRange = bars.slice(-15, -1)
-    .reduce((sum, b) => sum + b.high - b.low, 0) /
-    Math.max(1, bars.slice(-15, -1).length);
+  const previous = bars.slice(-15, -1);
+  const averageRange = previous.reduce(
+    (sum, b) => sum + b.high - b.low,
+    0
+  ) / Math.max(1, previous.length);
 
   const displacement =
     body > averageRange * 1.2 && body / range >= 0.65
       ? (c.close > c.open ? 'BULLISH' : 'BEARISH')
       : 'NONE';
 
-  return {
-    pattern,
-    bullish,
-    bearish,
-    displacement
-  };
+  return { pattern, bullish, bearish, displacement };
 }
 
-function analyzeFVG(bars) {
-  if (bars.length < 3) {
-    return { direction: 'NONE', retest: false, low: null, high: null };
+/* FAIR VALUE GAP
+   A gap must form before the latest candle.
+   The latest candle must return to the previously formed gap
+   before it can be called a retest.
+*/
+
+function analyzeFVG(bars, lookback = 30) {
+  const n = bars.length;
+
+  if (n < 4) {
+    return {
+      direction: 'NONE',
+      retest: false,
+      low: null,
+      high: null,
+      middleDisplacement: false
+    };
   }
 
-  const a = bars[bars.length - 3];
-  const b = bars[bars.length - 2];
-  const c = bars[bars.length - 1];
+  const latest = bars[n - 1];
 
-  // Three-candle fair-value gap.
+  // Search previously formed gaps, never treating the
+  // formation candle itself as a retest.
+  const start = Math.max(2, n - lookback);
+
+  for (let i = n - 2; i >= start; i--) {
+    const left = bars[i - 2];
+    const middle = bars[i];
+    const formation = bars[i];
+
+    if (formation.low > left.high) {
+      const low = left.high;
+      const high = formation.low;
+
+      // A later candle must overlap the gap.
+      const retest =
+        latest.low <= high &&
+        latest.high >= low;
+
+      if (retest) {
+        return {
+          direction: 'BULLISH',
+          low,
+          high,
+          retest: true,
+          formedAt: formation.time,
+          middleDisplacement: middle.close > middle.open
+        };
+      }
+    }
+
+    if (formation.high < left.low) {
+      const low = formation.high;
+      const high = left.low;
+
+      const retest =
+        latest.high >= low &&
+        latest.low <= high;
+
+      if (retest) {
+        return {
+          direction: 'BEARISH',
+          low,
+          high,
+          retest: true,
+          formedAt: formation.time,
+          middleDisplacement: middle.close < middle.open
+        };
+      }
+    }
+  }
+
+  // Check whether the latest candle itself has just formed
+  // a new gap. It is not a retest.
+  const a = bars[n - 3];
+  const b = bars[n - 2];
+  const c = bars[n - 1];
+
   if (c.low > a.high) {
-    const low = a.high;
-    const high = c.low;
-
     return {
       direction: 'BULLISH',
-      low,
-      high,
-      retest: c.low <= high && c.low >= low,
+      low: a.high,
+      high: c.low,
+      retest: false,
+      formedAt: c.time,
       middleDisplacement: b.close > b.open
     };
   }
 
   if (c.high < a.low) {
-    const low = c.high;
-    const high = a.low;
-
-    return {
-      direction: 'BEARISH',
-      low,
-      high,
-      retest: c.high >= low && c.high <= high,
-      middleDisplacement: b.close < b.open
-    };
-  }
-
-  // Also check whether the latest candle retests the previous
-  // three-candle gap.
-  const p = bars[bars.length - 2];
-  const q = bars[bars.length - 4];
-
-  if (q && c.low > q.high) {
-    return {
-      direction: 'BULLISH',
-      low: q.high,
-      high: c.low,
-      retest: false,
-      middleDisplacement: p.close > p.open
-    };
-  }
-
-  if (q && c.high < q.low) {
     return {
       direction: 'BEARISH',
       low: c.high,
-      high: q.low,
+      high: a.low,
       retest: false,
-      middleDisplacement: p.close < p.open
+      formedAt: c.time,
+      middleDisplacement: b.close < b.open
     };
   }
 
@@ -531,7 +561,18 @@ function analyzeFVG(bars) {
   };
 }
 
-function calculateScore(side, h1Trend, structure, candle, fvg, rsiValue, price, atrValue) {
+/* SIGNAL SCORING */
+
+function calculateScore(
+  side,
+  h1Trend,
+  structure,
+  candle,
+  fvg,
+  rsiValue,
+  price,
+  atrValue
+) {
   const reasons = [];
   let score = 0;
 
@@ -601,14 +642,14 @@ function calculateScore(side, h1Trend, structure, candle, fvg, rsiValue, price, 
     reasons.push('RSI 14 confirms momentum');
   }
 
-  return {
-    score,
-    maximumScore: 10,
-    reasons
-  };
+  return { score, maximumScore: 10, reasons };
 }
 
+/* SIGNAL GENERATOR */
+
 function makeSignal(bars5, bars15, bars1h, symbol, news) {
+  const lastBar = bars5.at(-1);
+
   const base = {
     symbol,
     signal: 'WAIT',
@@ -622,7 +663,7 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     maximumScore: 10,
     minimumScore: MIN_SCORE,
     reasons: [],
-    price: bars5.at(-1)?.close ?? null,
+    price: lastBar?.close ?? null,
     rsi: null,
     atr: null,
     entry: null,
@@ -633,7 +674,7 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     newsBlocked: news.blocked,
     newsReason: news.reason,
     newsVerified: news.verified,
-    barTime: bars5.at(-1)?.time ?? null,
+    barTime: lastBar?.time ?? null,
     updated: new Date().toISOString(),
     execution: 'SIGNAL + MANUAL APPROVAL ONLY',
     candles: {
@@ -644,7 +685,10 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
   };
 
   if (bars5.length < 35 || bars15.length < 30) {
-    return { ...base, reasons: ['Insufficient M5/M15 candles'] };
+    return {
+      ...base,
+      reasons: ['Insufficient M5/M15 candles']
+    };
   }
 
   if (bars1h.length < EMA_PERIOD) {
@@ -663,14 +707,16 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
   const currentRSI = rsi(closes5);
   const currentATR = atr(bars5);
   const h1EMA = ema(closes1h, EMA_PERIOD);
-
   const price = closes5.at(-1);
 
   if (
     ![currentRSI, currentATR, h1EMA, price].every(Number.isFinite) ||
     currentATR <= 0
   ) {
-    return { ...base, reasons: ['Indicator calculation incomplete'] };
+    return {
+      ...base,
+      reasons: ['Indicator calculation incomplete']
+    };
   }
 
   const h1Close = bars1h.at(-1).close;
@@ -711,13 +757,14 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
   let signal = 'WAIT';
   let chosen = null;
 
-  if (!news.blocked && volatile) {
+  if (!news.blocked && news.verified && volatile) {
     if (h1Trend === 'BULLISH' && buyScore.score >= MIN_SCORE) {
       signal = 'BUY';
       chosen = buyScore;
-    }
-
-    if (h1Trend === 'BEARISH' && sellScore.score >= MIN_SCORE) {
+    } else if (
+      h1Trend === 'BEARISH' &&
+      sellScore.score >= MIN_SCORE
+    ) {
       signal = 'SELL';
       chosen = sellScore;
     }
@@ -739,17 +786,19 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     takeProfit = entry - 2 * currentATR;
   }
 
-  const reasons = chosen
-    ? chosen.reasons
-    : [
-        news.blocked
-          ? 'News protection: trading blocked'
-          : !volatile
-            ? 'ATR volatility filter not satisfied'
-            : h1Trend === 'NEUTRAL'
-              ? 'H1 trend is neutral'
-              : `Confirmation score below ${MIN_SCORE}/10`
-      ];
+  let reasons;
+
+  if (chosen) {
+    reasons = chosen.reasons;
+  } else if (!news.verified || news.blocked) {
+    reasons = ['News protection: trading blocked or not verified'];
+  } else if (!volatile) {
+    reasons = ['ATR volatility filter not satisfied'];
+  } else if (h1Trend === 'NEUTRAL') {
+    reasons = ['H1 trend is neutral'];
+  } else {
+    reasons = [`Confirmation score below ${MIN_SCORE}/10`];
+  }
 
   if (!news.verified) {
     reasons.push('News could not be verified: fail-closed WAIT');
@@ -771,9 +820,9 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     candlePattern: candle.pattern,
     displacement: candle.displacement,
     fvg,
-    score: chosen ? chosen.score : Math.max(buyScore.score, sellScore.score),
-    maximumScore: 10,
-    minimumScore: MIN_SCORE,
+    score: chosen
+      ? chosen.score
+      : Math.max(buyScore.score, sellScore.score),
     reasons,
     price,
     rsi: Number(currentRSI.toFixed(2)),
@@ -781,7 +830,7 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     entry,
     stopLoss,
     takeProfit,
-    barTime: bars5.at(-1).time
+    barTime: lastBar.time
   };
 }
 
@@ -800,18 +849,19 @@ async function getSignal(symbol) {
   return signal;
 }
 
-/* PAPER TRADE TRACKER
-   Processes all unseen closed M5 candles after entry.
-   If SL and TP are touched in the same candle, SL wins.
-*/
+/* PAPER TRADE TRACKER */
+
 function updatePaperTrade(signal, bars) {
   const key = signal.symbol;
+
   const active = paperTrades.find(
     t => t.symbol === key && t.status === 'OPEN'
   );
 
   if (active) {
-    const unseen = bars.filter(b => b.time > active.barTime);
+    const unseen = bars.filter(
+      b => b.time > active.lastCheckedBarTime
+    );
 
     for (const b of unseen) {
       const hitSL = active.side === 'BUY'
@@ -829,6 +879,7 @@ function updatePaperTrade(signal, bars) {
         active.exit = hitSL ? active.sl : active.tp;
         active.closedAt = new Date().toISOString();
         active.exitBarTime = b.time;
+        active.lastCheckedBarTime = b.time;
         break;
       }
 
@@ -838,17 +889,17 @@ function updatePaperTrade(signal, bars) {
 
   if (signal.signal === 'WAIT' || !signal.entry) return;
 
-  const last = lastPaperSignal.get(key);
-
-  if (last === signal.barTime) return;
-
-  lastPaperSignal.set(key, signal.barTime);
-
   if (
     paperTrades.some(
       t => t.symbol === key && t.status === 'OPEN'
     )
   ) return;
+
+  const last = lastPaperSignal.get(key);
+
+  if (last === signal.barTime) return;
+
+  lastPaperSignal.set(key, signal.barTime);
 
   paperTrades.push({
     id: `${key}-${signal.barTime}`,
@@ -869,35 +920,62 @@ function updatePaperTrade(signal, bars) {
   }
 }
 
+/* PERFORMANCE METRICS
+   Uses each trade's actual entry, SL and TP to calculate R.
+   Open trades are excluded from closed-trade performance.
+*/
+
+function tradeR(t) {
+  const risk = Math.abs(t.entry - t.sl);
+
+  if (!Number.isFinite(risk) || risk <= 0) return 0;
+
+  if (t.status === 'LOSS') return -1;
+
+  if (t.status === 'WIN') {
+    const reward = Math.abs(t.tp - t.entry);
+    return reward / risk;
+  }
+
+  return 0;
+}
+
 function metrics(trades) {
   const closed = trades.filter(
     t => t.status === 'WIN' || t.status === 'LOSS'
   );
 
-  const wins = closed.filter(t => t.status === 'WIN').length;
-  const losses = closed.length - wins;
-  const winR = 4 / 3;
+  const open = trades.filter(t => t.status === 'OPEN').length;
 
-  const returns = closed.map(
-    t => t.status === 'WIN' ? winR : -1
-  );
+  const wins = closed.filter(t => t.status === 'WIN').length;
+  const losses = closed.filter(t => t.status === 'LOSS').length;
+
+  const returns = closed.map(tradeR);
 
   let equity = 0;
   let peak = 0;
   let maxDD = 0;
 
-  for (const x of returns) {
-    equity += x;
+  for (const value of returns) {
+    equity += value;
     peak = Math.max(peak, equity);
     maxDD = Math.max(maxDD, peak - equity);
   }
 
-  const grossProfit = wins * winR;
-  const grossLoss = losses;
+  const grossProfit = returns
+    .filter(v => v > 0)
+    .reduce((a, b) => a + b, 0);
+
+  const grossLoss = Math.abs(
+    returns.filter(v => v < 0)
+      .reduce((a, b) => a + b, 0)
+  );
+
+  const netR = returns.reduce((a, b) => a + b, 0);
 
   return {
     trades: closed.length,
-    open: trades.filter(t => t.status === 'OPEN').length,
+    open,
     wins,
     losses,
 
@@ -905,21 +983,17 @@ function metrics(trades) {
       ? Number((wins / closed.length * 100).toFixed(2))
       : null,
 
-    profitFactor: grossLoss
-      ? Number((grossProfit / grossLoss).toFixed(2))
-      : wins ? null : 0,
+    profitFactor: grossLoss > 0
+      ? Number((grossProfit / grossLoss).toFixed(3))
+      : grossProfit > 0 ? null : 0,
 
-    netR: Number(
-      returns.reduce((a, b) => a + b, 0).toFixed(4)
-    ),
-
+    grossProfitR: Number(grossProfit.toFixed(4)),
+    grossLossR: Number(grossLoss.toFixed(4)),
+    netR: Number(netR.toFixed(4)),
     maxDrawdownR: Number(maxDD.toFixed(4)),
 
     expectancyR: closed.length
-      ? Number(
-          (returns.reduce((a, b) => a + b, 0) /
-          closed.length).toFixed(4)
-        )
+      ? Number((netR / closed.length).toFixed(4))
       : null
   };
 }
@@ -934,50 +1008,90 @@ function metricsBySymbol(trades) {
 }
 
 /* HISTORICAL BACKTEST
-   Each M5 entry uses only H1/M15 candles that had closed
-   by that M5 candle's timestamp. Pivots require right-side
-   confirmation before they are used.
+   1. Signal is calculated after the M5 candle closes.
+   2. M15/H1 history includes only candles closed by that time.
+   3. Entry is the NEXT M5 candle OPEN.
+   4. SL and TP use ATR from the signal candle.
+   5. SL wins if SL and TP are touched in the same candle.
+   6. No overlapping positions are counted.
+   7. Unfinished positions are reported as OPEN.
 */
+
 function backtest(b5, b15, b1h, symbol) {
   const trades = [];
+  let signalsFound = 0;
+  let skippedWhileInTrade = 0;
 
   for (let i = 35; i < b5.length - 1; i++) {
-    const t = b5[i].time;
+    const signalBar = b5[i];
+    const signalCloseTime =
+      signalBar.time + INTERVALS['5M'];
 
     const hist5 = b5.slice(0, i + 1);
-    const hist15 = b15.filter(b => b.time + INTERVALS['15M'] <= t);
-    const hist1h = b1h.filter(b => b.time + INTERVALS['1H'] <= t);
+
+    const hist15 = b15.filter(
+      b => b.time + INTERVALS['15M'] <= signalCloseTime
+    );
+
+    const hist1h = b1h.filter(
+      b => b.time + INTERVALS['1H'] <= signalCloseTime
+    );
 
     if (
       hist15.length < 30 ||
       hist1h.length < EMA_PERIOD
     ) continue;
 
-    const news = {
+    // Historical news is deliberately not simulated.
+    // This is disclosed in the backtest report.
+    const historicalNews = {
       blocked: false,
-      verified: false,
-      reason: 'Historical news not tested'
+      verified: true,
+      reason: 'Historical news filter not simulated'
     };
 
-    const s = makeSignal(hist5, hist15, hist1h, symbol, news);
+    const s = makeSignal(
+      hist5,
+      hist15,
+      hist1h,
+      symbol,
+      historicalNews
+    );
 
     if (!['BUY', 'SELL'].includes(s.signal)) continue;
 
-    const entry = b5[i].close;
+    signalsFound++;
+
     const side = s.signal;
 
+    // The next M5 candle's OPEN is the simulated entry.
+    const entryBar = b5[i + 1];
+    const entry = entryBar.open;
+
+    const riskDistance = 1.5 * s.atr;
+    const rewardDistance = 2 * s.atr;
+
+    if (
+      !Number.isFinite(entry) ||
+      !Number.isFinite(riskDistance) ||
+      !Number.isFinite(rewardDistance) ||
+      riskDistance <= 0
+    ) continue;
+
     const sl = side === 'BUY'
-      ? entry - 1.5 * s.atr
-      : entry + 1.5 * s.atr;
+      ? entry - riskDistance
+      : entry + riskDistance;
 
     const tp = side === 'BUY'
-      ? entry + 2 * s.atr
-      : entry - 2 * s.atr;
+      ? entry + rewardDistance
+      : entry - rewardDistance;
 
     let result = 'OPEN';
     let exit = null;
     let exitTime = null;
+    let exitIndex = b5.length - 1;
 
+    // Start checking from the entry candle itself.
     for (let j = i + 1; j < b5.length; j++) {
       const bar = b5[j];
 
@@ -990,42 +1104,69 @@ function backtest(b5, b15, b1h, symbol) {
         : bar.low <= tp;
 
       if (hitSL || hitTP) {
+        // Conservative rule when both are touched.
         result = hitSL ? 'LOSS' : 'WIN';
         exit = hitSL ? sl : tp;
         exitTime = bar.time;
+        exitIndex = j;
         break;
       }
     }
 
-    if (result !== 'OPEN') {
-      trades.push({
-        symbol,
-        side,
-        score: s.score,
-        entry,
-        sl,
-        tp,
-        status: result,
-        exit,
-        openedAt: new Date(t).toISOString(),
-        closedAt: new Date(exitTime).toISOString()
-      });
+    trades.push({
+      symbol,
+      side,
+      score: s.score,
+      entry,
+      sl,
+      tp,
+      riskDistance,
+      rewardDistance,
+      status: result,
+      exit,
+      openedAt: new Date(entryBar.time).toISOString(),
+      signalAt: new Date(signalBar.time).toISOString(),
+      closedAt: exitTime
+        ? new Date(exitTime).toISOString()
+        : null,
+      exitBarTime: exitTime,
+      rMultiple: result === 'OPEN'
+        ? null
+        : result === 'WIN'
+          ? rewardDistance / riskDistance
+          : -1
+    });
 
-      i += 1;
+    if (result === 'OPEN') {
+      // The remaining historical window cannot close this trade.
+      // No later trades are counted after this unfinished position.
+      break;
     }
+
+    // Do not allow another signal while this position was open.
+    const skipped = Math.max(0, exitIndex - i - 1);
+    skippedWhileInTrade += skipped;
+
+    // The next iteration begins after the exit candle.
+    i = exitIndex;
   }
 
   const stats = metrics(trades);
 
+  const closedTrades = trades.filter(
+    t => t.status !== 'OPEN'
+  );
+
   return {
-    strategy: 'H1 EMA200 + M15 STRUCTURE/LIQUIDITY + M5 CONFIRMATION',
+    strategy:
+      'H1 EMA200 + M15 STRUCTURE/LIQUIDITY + M5 CONFIRMATION',
+
     symbol,
 
     period: {
       from: b5[0]
         ? new Date(b5[0].time).toISOString()
         : null,
-
       to: b5.at(-1)
         ? new Date(b5.at(-1).time).toISOString()
         : null
@@ -1040,15 +1181,30 @@ function backtest(b5, b15, b1h, symbol) {
     minimumScore: MIN_SCORE,
     emaPeriod: EMA_PERIOD,
 
+    executionModel: {
+      signal: 'After M5 candle close',
+      entry: 'Next M5 candle open',
+      stopLoss: '1.5 x signal ATR',
+      takeProfit: '2.0 x signal ATR',
+      sameCandleSLTP: 'SL counted first',
+      overlappingTrades: 'Prevented',
+      unfinishedTrades: 'Reported as OPEN'
+    },
+
+    signalsFound,
+    skippedWhileInTrade,
+
+    historicalNewsTested: false,
+
     disclaimer:
-      'This tests only the returned candle window. Historical TickAtlas events, spread, commissions, funding, fees and slippage are not included. A signal is evaluated at the close of its M5 candle. If SL and TP touch in one candle, SL is counted first. A short sample is not proof of profitability.',
+      'This tests only the returned candle window. Historical TickAtlas news events, spread, commissions, funding, fees and slippage are not included. Entry is simulated at the next M5 candle open. If SL and TP touch in one candle, SL is counted first. A short sample is not proof of profitability.',
 
     sampleWarning:
-      trades.length < 30
+      closedTrades.length < 30
         ? 'Fewer than 30 closed trades: sample is too small for a reliable performance conclusion.'
-        : trades.length < 100
+        : closedTrades.length < 100
           ? 'Fewer than 100 closed trades: results remain preliminary.'
-          : 'Check out-of-sample and forward paper performance before considering any live use.',
+          : 'Evaluate out-of-sample and forward paper results before considering live use.',
 
     ...stats,
 
@@ -1062,6 +1218,7 @@ function backtest(b5, b15, b1h, symbol) {
 }
 
 /* HEALTH */
+
 app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
@@ -1074,6 +1231,7 @@ app.get('/api/health', (req, res) => {
 });
 
 /* NEWS TEST */
+
 app.get('/api/news-test', async (req, res) => {
   const s = validSymbol(req.query.symbol)
     ? req.query.symbol
@@ -1105,6 +1263,7 @@ app.get('/api/news-check-test', async (req, res) => {
 });
 
 /* SIGNAL */
+
 app.get('/api/signal', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
 
@@ -1131,14 +1290,18 @@ app.get('/api/signal', async (req, res) => {
 });
 
 /* CANDLES */
+
 app.get('/api/candles', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
+
   const tf = ['5M', '15M', '1H'].includes(req.query.timeframe)
     ? req.query.timeframe
     : '5M';
 
   if (!validSymbol(symbol)) {
-    return res.status(400).json({ error: 'Unsupported symbol' });
+    return res.status(400).json({
+      error: 'Unsupported symbol'
+    });
   }
 
   try {
@@ -1165,11 +1328,14 @@ app.get('/api/candles', async (req, res) => {
 });
 
 /* BACKTEST */
+
 app.get('/api/backtest', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
 
   if (!validSymbol(symbol)) {
-    return res.status(400).json({ error: 'Unsupported symbol' });
+    return res.status(400).json({
+      error: 'Unsupported symbol'
+    });
   }
 
   try {
@@ -1190,12 +1356,13 @@ app.get('/api/backtest', async (req, res) => {
 });
 
 /* PAPER STATISTICS */
+
 app.get('/api/paper', (req, res) => {
   res.json({
     mode: 'IN-MEMORY PAPER SIMULATION',
 
     warning:
-      'Paper records reset when Render restarts or redeploys. Polling runs when dashboard requests signals.',
+      'Paper records reset when Render restarts or redeploys. Polling runs when dashboard requests signals. Paper entries are simulated at the signal candle close and are not the historical backtest.',
 
     metrics: metrics(paperTrades),
     bySymbol: metricsBySymbol(paperTrades),
@@ -1204,6 +1371,7 @@ app.get('/api/paper', (req, res) => {
 });
 
 /* HISTORY */
+
 app.get('/api/history', (req, res) => {
   res.json({
     decisions: decisions.slice(-100),
@@ -1212,6 +1380,7 @@ app.get('/api/history', (req, res) => {
 });
 
 /* MANUAL DECISION LOG ONLY */
+
 app.post('/api/decision', (req, res) => {
   const { symbol, decision, signal, barTime } = req.body || {};
 
@@ -1243,6 +1412,7 @@ app.post('/api/decision', (req, res) => {
 });
 
 /* MOBILE DASHBOARD */
+
 app.get('/', (req, res) => {
   res.type('html').send(`<!doctype html>
 <html>
@@ -1273,6 +1443,7 @@ select{width:100%;background:#263850;color:white;margin:8px 0}
 .stat b{display:block;font-size:17px;margin-top:5px}
 #chart{height:340px;width:100%}
 button{margin:4px 3px 4px 0}
+button:disabled{opacity:.5}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c5d3e8}
 @media(min-width:650px){
 .stats{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -1285,7 +1456,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c5d3e8}
 
 <h2>PRIMEXBT UNIVERSAL PRO</h2>
 <div class="muted">
-Market structure + liquidity · Signal + manual approval · DEMO only
+Market structure + liquidity · Signal + manual approval · DEMO research
 </div>
 
 <div class="card">
@@ -1349,7 +1520,8 @@ Reject signal (log only)
 <b>Historical backtest · last available candles</b>
 <p class="muted">
 H1 EMA200 + M15 structure/liquidity + M5 entry confirmation.
-Short samples are not proof of a reliable strategy.
+Entries use the next M5 candle open. Overlapping trades are prevented.
+Historical news and trading costs are not included.
 </p>
 
 <button id="runbt" class="neutral">Run backtest</button>
@@ -1606,7 +1778,8 @@ async function refresh() {
 
 async function loadPaper() {
   try {
-    const d = await (await fetch('/api/paper')).json();
+    const r = await fetch('/api/paper');
+    const d = await r.json();
     const m = d.metrics;
 
     $('paper').textContent = JSON.stringify({
@@ -1697,7 +1870,7 @@ $('runbt').onclick = async () => {
 
     const d = await r.json();
 
-    if (!r.ok) throw new Error(d.error);
+    if (!r.ok) throw new Error(d.error || 'Backtest failed');
 
     $('bt').textContent = JSON.stringify(d, null, 2);
 
