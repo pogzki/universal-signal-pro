@@ -733,6 +733,29 @@ app.get("/api/primexbt/demo-preview", async (req, res) => {
   }
 });
 
+app.get("/api/news-check-test", async (req, res) => {
+  try {
+    const symbol = req.query.symbol || "BTC/USD";
+    const result = await checkHighImpactNews(symbol);
+
+    return res.json({
+      ok: true,
+      symbol,
+      newsBlocked: result.blocked,
+      reason: result.reason || null,
+      execution: "NO ORDERS PLACED",
+      testedAt: new Date().toISOString()
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      message: error.message,
+      execution: "NO ORDERS PLACED"
+    });
+  }
+});
+
 app.listen(PORT, () => {
   console.log("PrimeXBT Universal Pro running on port " + PORT);
 });
