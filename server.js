@@ -274,7 +274,77 @@ function atr(bars, period = 14) {
   return value;
 }
 
+async function checkHighImpactNews(symbol) {
+  if (!TICKATLAS_API_KEY) {
+    return { blocked: true, reason: "NEWS API KEY MISSING" };
+  }
+
+  const currencyMap = {
+    "BTC/USD": ["USD"],
+    "ETH/USD": ["USD"],
+    "XAU/USD": ["USD"],
+    "EUR/USD": ["EUR", "USD"],
+    "GBP/USD": ["GBP", "USD"],
+    "USD/JPY": ["USD", "JPY"],
+    "AUD/USD": ["AUD", "USD"]
+  };
+
+  const currencies = currencyMap[symbol] || [];
+
+  try {
+    const response = await fetch(
+      "https://tickatlas.com/v1/calendar?impact=high&next_hours=72&limit=100",
+      {
+        headers: {
+          "X-API-Key": TICKATLAS_API_KEY
+        }
+      }
+    );
+
+    if (!response.ok) {
+      return { blocked: true, reason: "NEWS API ERROR" };
+    }
+
+    const result = await response.json();
+    const events = result.data?.events || [];
+    const now = Date.now();
+
+    const activeEvent = events.find(event => {
+      if (!currencies.includes(event.currency)) return false;
+
+      const eventTime = new Date(event.datetime).getTime();
+      const difference = (eventTime - now) / 60000;
+
+      return difference >= -NEWS_BLOCK_MINUTES_AFTER &&
+             difference <= NEWS_BLOCK_MINUTES_BEFORE;
+    });
+
+    return {
+      blocked: Boolean(activeEvent),
+      reason: activeEvent ? activeEvent.event : null
+    };
+
+  } catch (error) {
+    return { blocked: true, reason: "NEWS CHECK FAILED" };
+  }
+}
+
+
 async function getSignal(symbol = SYMBOL) {
+  const newsCheck = await checkHighImpactNews(symbol);
+
+  if (newsCheck.blocked) {
+    return {
+      symbol,
+      signal: "WAIT",
+      trend: "NEWS BLOCKED",
+      reason: newsCheck.reason,
+      newsBlocked: true,
+      execution: "MANUAL APPROVAL ONLY",
+      updated: new Date().toISOString()
+    };
+  }
+
   const [bars5, bars15] = await Promise.all([
     getBars("5M", symbol),
     getBars("15M", symbol)
@@ -301,7 +371,9 @@ async function getSignal(symbol = SYMBOL) {
     currentATR === null ||
     trendEMA === null ||
     !Number.isFinite(currentATR) ||
-    currentATR <= 0
+    currentATR <= 0 ||
+    !Number.isFinite(latestPrice) ||
+    latestPrice <= 0
   ) {
     throw new Error("Indicator calculation incomplete");
   }
@@ -317,20 +389,28 @@ async function getSignal(symbol = SYMBOL) {
 
   const volatilityOK = currentATR / latestPrice >= 0.0005;
 
-  if (volatilityOK && trend === "BULLISH" &&
-      previousRSI <= 55 && currentRSI > 55) {
+  if (
+    volatilityOK &&
+    trend === "BULLISH" &&
+    previousRSI <= 55 &&
+    currentRSI > 55
+  ) {
     signal = "BUY";
     entry = latestPrice;
-    stopLoss = entry - (currentATR * 1.5);
-    takeProfit = entry + (currentATR * 2);
+    stopLoss = entry - currentATR * 1.5;
+    takeProfit = entry + currentATR * 2;
   }
 
-  if (volatilityOK && trend === "BEARISH" &&
-      previousRSI >= 45 && currentRSI < 45) {
+  if (
+    volatilityOK &&
+    trend === "BEARISH" &&
+    previousRSI >= 45 &&
+    currentRSI < 45
+  ) {
     signal = "SELL";
     entry = latestPrice;
-    stopLoss = entry + (currentATR * 1.5);
-    takeProfit = entry - (currentATR * 2);
+    stopLoss = entry + currentATR * 1.5;
+    takeProfit = entry - currentATR * 2;
   }
 
   const decimals = 2;
@@ -347,6 +427,7 @@ async function getSignal(symbol = SYMBOL) {
     takeProfit: takeProfit === null ? null : Number(takeProfit.toFixed(decimals)),
     riskReward: "1:1.33",
     timeframe: "M15 trend / M5 entry",
+    newsBlocked: false,
     updated: new Date().toISOString(),
     execution: "MANUAL APPROVAL ONLY",
     candles: {
@@ -355,7 +436,6 @@ async function getSignal(symbol = SYMBOL) {
     }
   };
 }
-
 
 app.get("/api/signal", async (req, res) => {
   try {
