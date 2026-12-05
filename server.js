@@ -143,7 +143,8 @@ const SYMBOLS = [
   "GBP/USD",
   "USD/JPY",
   "AUD/USD",
-  "XAG/USD"
+  "XAG/USD",
+  "US30"
 ];
 
 const SYMBOL = process.env.PRIMEXBT_SYMBOL || "BTC/USD";
