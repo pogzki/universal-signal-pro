@@ -1411,6 +1411,427 @@ app.post('/api/decision', (req, res) => {
   res.json({ ok: true, item });
 });
 
+/* =========================================================
+   UNIVERSAL SIGNAL PRO — ONE-PASTE MULTI-INSTRUMENT ALERTS
+   Scans all registered symbols.
+   BUY / SELL alerts only. No automatic trading.
+========================================================= */
+
+const ALERT_SCAN_INTERVAL = 30000;
+const ALERT_CACHE_MS = 20000;
+const ALERT_MAX_CANDLE_AGE_MS = 10 * 60 * 1000;
+
+let alertScanCache = null;
+let alertScanTime = 0;
+let alertScanRunning = null;
+
+/* Scan every registered instrument in small batches. */
+
+async function runUniversalAlertScan() {
+  const signals = [];
+  const errors = [];
+
+  for (let i = 0; i < SYMBOLS.length; i += 3) {
+    const batch = SYMBOLS.slice(i, i + 3);
+
+    const results = await Promise.allSettled(
+      batch.map(symbol => getSignal(symbol))
+    );
+
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') {
+        const s = result.value;
+
+        const candleCloseTime =
+          Number(s.barTime) + INTERVALS['5M'];
+
+        const candleAge =
+          Date.now() - candleCloseTime;
+
+        const fresh =
+          Number.isFinite(candleAge) &&
+          candleAge >= 0 &&
+          candleAge <= ALERT_MAX_CANDLE_AGE_MS;
+
+        const validPrices = [
+          s.entry,
+          s.stopLoss,
+          s.takeProfit
+        ].every(v => Number.isFinite(Number(v)));
+
+        const eligible =
+          fresh &&
+          ['BUY', 'SELL'].includes(s.signal) &&
+          Number(s.score) >= MIN_SCORE &&
+          s.newsVerified === true &&
+          s.newsBlocked === false &&
+          validPrices &&
+          Number.isFinite(Number(s.barTime));
+
+        signals.push({
+          ...s,
+          alertEligible: eligible,
+          alertFresh: fresh,
+          alertReason: !fresh
+            ? 'Stale or unavailable M5 candle'
+            : !s.newsVerified || s.newsBlocked
+              ? 'News protection not cleared'
+              : !validPrices
+                ? 'Invalid entry or risk levels'
+                : !['BUY', 'SELL'].includes(s.signal)
+                  ? 'No qualifying signal'
+                  : Number(s.score) < MIN_SCORE
+                    ? 'Score below minimum'
+                    : 'Qualified'
+        });
+
+      } else {
+        errors.push({
+          symbol: batch[index],
+          error: result.reason?.message || 'Scan failed'
+        });
+      }
+    });
+  }
+
+  return {
+    updated: new Date().toISOString(),
+    totalSymbols: SYMBOLS.length,
+    symbolsScanned: signals.length,
+    signals,
+    errors
+  };
+}
+
+/* Scanner API with cache and overlapping-request protection. */
+
+app.get('/api/signals', async (req, res) => {
+  try {
+    if (
+      alertScanCache &&
+      Date.now() - alertScanTime < ALERT_CACHE_MS
+    ) {
+      return res.json({
+        connected: true,
+        cached: true,
+        ...alertScanCache
+      });
+    }
+
+    if (!alertScanRunning) {
+      alertScanRunning = runUniversalAlertScan()
+        .then(result => {
+          alertScanCache = result;
+          alertScanTime = Date.now();
+          return result;
+        })
+        .finally(() => {
+          alertScanRunning = null;
+        });
+    }
+
+    const result = await alertScanRunning;
+
+    res.json({
+      connected: true,
+      cached: false,
+      ...result
+    });
+
+  } catch (e) {
+    res.status(503).json({
+      connected: false,
+      error: e.message,
+      signals: [],
+      symbolsScanned: 0,
+      totalSymbols: SYMBOLS.length
+    });
+  }
+});
+
+/* Automatically inject the alert panel and browser code
+   into the existing dashboard. No other HTML edits needed. */
+
+const ALERT_PANEL_HTML = `
+<div class="card" id="universalAlertCard">
+  <b>ALL-INSTRUMENT BUY / SELL ALERTS</b>
+
+  <p class="muted">
+    Monitoring all registered instruments.
+    Minimum score: ${MIN_SCORE}/10.
+    News verification and candle freshness required.
+  </p>
+
+  <button id="universalEnableAlerts" class="buy">
+    ENABLE PHONE ALERTS + SOUND
+  </button>
+
+  <div id="universalAlertStatus" class="muted">
+    Scanner starting...
+  </div>
+
+  <div id="universalAlertList" class="muted">
+    No new qualifying signals.
+  </div>
+</div>
+`;
+
+const ALERT_CLIENT_SCRIPT = String.raw`
+(function () {
+  'use strict';
+
+  const alertButton =
+    document.getElementById('universalEnableAlerts');
+
+  const alertStatus =
+    document.getElementById('universalAlertStatus');
+
+  const alertList =
+    document.getElementById('universalAlertList');
+
+  if (!alertButton || !alertStatus || !alertList) return;
+
+  let enabled = false;
+  let audioContext = null;
+  let scanning = false;
+
+  let notified = new Set();
+
+  try {
+    notified = new Set(JSON.parse(
+      localStorage.getItem('universalProAlertHistory') || '[]'
+    ));
+  } catch (e) {
+    notified = new Set();
+  }
+
+  function signalKey(s) {
+    return [
+      s.symbol,
+      s.signal,
+      s.barTime
+    ].join('|');
+  }
+
+  function saveHistory() {
+    try {
+      localStorage.setItem(
+        'universalProAlertHistory',
+        JSON.stringify(Array.from(notified).slice(-300))
+      );
+    } catch (e) {}
+  }
+
+  function playSound() {
+    if (!enabled || !audioContext) return;
+    if (audioContext.state !== 'running') return;
+
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+
+    oscillator.type = 'sine';
+    oscillator.frequency.value = 850;
+
+    gain.gain.setValueAtTime(
+      0.18,
+      audioContext.currentTime
+    );
+
+    gain.gain.exponentialRampToValueAtTime(
+      0.001,
+      audioContext.currentTime + 0.7
+    );
+
+    oscillator.connect(gain);
+    gain.connect(audioContext.destination);
+
+    oscillator.start();
+    oscillator.stop(audioContext.currentTime + 0.7);
+  }
+
+  function displayAlert(s) {
+    const message =
+      s.symbol + ' — ' + s.signal +
+      ' | Entry: ' + s.entry +
+      ' | SL: ' + s.stopLoss +
+      ' | TP: ' + s.takeProfit +
+      ' | Score: ' + s.score + '/10';
+
+    const item = document.createElement('div');
+    item.className = 'stat';
+    item.style.marginTop = '8px';
+    item.textContent =
+      new Date().toLocaleTimeString() + ' — ' + message;
+
+    alertList.prepend(item);
+
+    while (alertList.children.length > 10) {
+      alertList.removeChild(alertList.lastChild);
+    }
+
+    playSound();
+
+    if (
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        new Notification(
+          'UNIVERSAL SIGNAL PRO — ' + s.signal,
+          {
+            body: message,
+            tag: signalKey(s),
+            requireInteraction: true
+          }
+        );
+      } catch (e) {}
+    }
+  }
+
+  async function enableAlerts() {
+    try {
+      const AudioClass =
+        window.AudioContext || window.webkitAudioContext;
+
+      if (AudioClass && !audioContext) {
+        audioContext = new AudioClass();
+      }
+
+      if (
+        audioContext &&
+        audioContext.state === 'suspended'
+      ) {
+        await audioContext.resume();
+      }
+
+      let permission = 'unsupported';
+
+      if ('Notification' in window) {
+        permission = Notification.permission;
+
+        if (permission === 'default') {
+          permission = await Notification.requestPermission();
+        }
+      }
+
+      enabled = true;
+
+      if (permission === 'granted') {
+        alertStatus.textContent =
+          'ACTIVE — phone notifications and sound enabled.';
+      } else {
+        alertStatus.textContent =
+          'ACTIVE — sound enabled; phone notifications not permitted.';
+      }
+
+      playSound();
+      scanSignals();
+
+    } catch (e) {
+      alertStatus.textContent =
+        'Activation error: ' + e.message;
+    }
+  }
+
+  async function scanSignals() {
+    if (scanning) return;
+
+    scanning = true;
+
+    try {
+      const response = await fetch('/api/signals', {
+        cache: 'no-store'
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.connected) {
+        throw new Error(data.error || 'Scanner unavailable');
+      }
+
+      alertStatus.textContent =
+        'SCANNING ' + data.symbolsScanned +
+        '/' + data.totalSymbols +
+        ' instruments · ' +
+        new Date(data.updated).toLocaleTimeString() +
+        (enabled ? ' · ALERTS ACTIVE' : ' · TAP TO ENABLE ALERTS');
+
+      const qualified = (data.signals || []).filter(
+        s => s.alertEligible === true
+      );
+
+      if (!enabled) {
+        if (!qualified.length && !alertList.children.length) {
+          alertList.textContent =
+            'Monitoring. No qualifying BUY/SELL signals yet.';
+        }
+        return;
+      }
+
+      for (const s of qualified) {
+        const key = signalKey(s);
+
+        if (notified.has(key)) continue;
+
+        notified.add(key);
+        saveHistory();
+        displayAlert(s);
+      }
+
+      if (!qualified.length && !alertList.children.length) {
+        alertList.textContent =
+          'No qualifying BUY/SELL signals. Monitoring continues.';
+      }
+
+    } catch (e) {
+      alertStatus.textContent =
+        'SCANNER ERROR — ' + e.message;
+
+    } finally {
+      scanning = false;
+    }
+  }
+
+  alertButton.addEventListener('click', enableAlerts);
+
+  scanSignals();
+  setInterval(scanSignals, 30000);
+
+})();
+`;
+
+/* Middleware inserts the alert interface into the existing
+   dashboard response without changing its original source. */
+
+app.use((req, res, next) => {
+  if (req.path !== '/') return next();
+
+  const originalSend = res.send;
+
+  res.send = function (body) {
+    if (
+      typeof body === 'string' &&
+      body.includes('</main>') &&
+      body.includes('</body>')
+    ) {
+      body = body.replace(
+        '</main>',
+        ALERT_PANEL_HTML + '</main>'
+      );
+
+      body = body.replace(
+        '</body>',
+        '<script>' + ALERT_CLIENT_SCRIPT +
+        '</script></body>'
+      );
+    }
+
+    return originalSend.call(this, body);
+  };
+
+  next();
+});
+
 /* MOBILE DASHBOARD */
 
 app.get('/', (req, res) => {
