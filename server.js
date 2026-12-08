@@ -1,5 +1,23 @@
-
 'use strict';
+
+/*
+ * PRIME XBT UNIVERSAL SIGNAL PRO
+ * Research / paper mode only. No broker order endpoints are called.
+ *
+ * Strategy:
+ *   H1 EMA200 direction
+ *   M15 swing structure, BOS/CHoCH and liquidity sweep
+ *   M5 candle / displacement / FVG / RSI14 confirmation
+ *
+ * Important:
+ *   - Closed candles only.
+ *   - All three timeframes must pass freshness checks.
+ *   - News verification fails closed.
+ *   - Historical backtest enters at the next M5 candle open.
+ *   - Paper tracker also waits for the next M5 candle before filling.
+ *   - If SL and TP touch in the same candle, SL is counted first.
+ *   - Historical news, spread, fees and slippage are not simulated.
+ */
 
 const express = require('express');
 const app = express();
@@ -15,25 +33,25 @@ const SYMBOLS = [
   'AUD/USD', 'XAG/USD', 'US30'
 ];
 
-const INTERVALS = {
-  '5M': 300000,
-  '15M': 900000,
-  '1H': 3600000
-};
-
+const INTERVALS = { '5M': 300000, '15M': 900000, '1H': 3600000 };
 const NEWS_BEFORE_MIN = 15;
 const NEWS_AFTER_MIN = 15;
 const MAX_LOG = 500;
 const MIN_SCORE = 6;
 const EMA_PERIOD = 200;
+const RSI_PERIOD = 14;
+const ATR_PERIOD = 14;
+const MAX_CANDLE_AGE = { '5M': 2 * 300000, '15M': 2 * 900000, '1H': 2 * 3600000 };
+const REQUEST_TIMEOUT_MS = 12000;
 
 const decisions = [];
 const paperTrades = [];
+const pendingPaper = new Map();
 const lastPaperSignal = new Map();
+const barsCache = new Map();
+const newsCache = new Map();
 
-function validSymbol(s) {
-  return SYMBOLS.includes(String(s || ''));
-}
+function validSymbol(s) { return SYMBOLS.includes(String(s || '')); }
 
 function normalizeTime(t) {
   const n = Number(t);
@@ -48,26 +66,61 @@ function normalizeBar(b) {
   const low = Number(b.low ?? b.l);
   const close = Number(b.close ?? b.c);
 
-  if (![time, open, high, low, close].every(Number.isFinite)) {
-    return null;
-  }
+  if (![time, open, high, low, close].every(Number.isFinite)) return null;
 
-  if (
-    high < low ||
-    open <= 0 ||
-    close <= 0 ||
-    high < open ||
-    high < close ||
-    low > open ||
-    low > close
-  ) return null;
+  if (high < low || open <= 0 || close <= 0 || high < open ||
+      high < close || low > open || low > close) return null;
 
   return { time, open, high, low, close };
+}
+
+function freshness(bars, tf, now = Date.now()) {
+  if (!bars.length) {
+    return { ok: false, ageMs: null, reason: `${tf} candles missing` };
+  }
+
+  const last = bars[bars.length - 1];
+  const closeTime = last.time + INTERVALS[tf];
+  const ageMs = now - closeTime;
+
+  if (!Number.isFinite(ageMs) || ageMs < -5000) {
+    return { ok: false, ageMs, reason: `${tf} candle timestamp is in the future` };
+  }
+
+  if (ageMs > MAX_CANDLE_AGE[tf]) {
+    return {
+      ok: false,
+      ageMs,
+      reason: `${tf} feed stale (${Math.round(ageMs / 60000)} min since candle close)`
+    };
+  }
+
+  return { ok: true, ageMs, reason: 'Fresh' };
+}
+
+async function fetchJson(url, headers = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const r = await fetch(url, { headers, signal: controller.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function getBars(barSize, symbol, limit = 300) {
   if (!INTERVALS[barSize] || !validSymbol(symbol)) {
     throw new Error('Invalid symbol or timeframe');
+  }
+
+  const key = `${symbol}|${barSize}|${limit}`;
+  const cached = barsCache.get(key);
+
+  if (cached && Date.now() - cached.at < 8000) {
+    return cached.bars;
   }
 
   const params = new URLSearchParams({
@@ -76,16 +129,10 @@ async function getBars(barSize, symbol, limit = 300) {
     limit: String(Math.min(500, Math.max(30, limit)))
   });
 
-  const response = await fetch(
-    `${API}/v3/trading/bars?${params.toString()}`,
-    { headers: { Accept: 'application/json' } }
+  const data = await fetchJson(
+    `${API}/v3/trading/bars?${params}`,
+    { Accept: 'application/json' }
   );
-
-  if (!response.ok) {
-    throw new Error(`PrimeXBT ${barSize} candles HTTP ${response.status}`);
-  }
-
-  const data = await response.json();
 
   if (!Array.isArray(data.bars)) {
     throw new Error(`Unexpected PrimeXBT ${barSize} candle format`);
@@ -93,7 +140,7 @@ async function getBars(barSize, symbol, limit = 300) {
 
   const now = Date.now();
 
-  const bars = data.bars
+  const mapped = data.bars
     .map(normalizeBar)
     .filter(Boolean)
     .filter(b => b.time + INTERVALS[barSize] <= now)
@@ -101,13 +148,19 @@ async function getBars(barSize, symbol, limit = 300) {
 
   const unique = [];
 
-  for (const b of bars) {
+  for (const b of mapped) {
     if (!unique.length || unique[unique.length - 1].time !== b.time) {
       unique.push(b);
+    } else {
+      unique[unique.length - 1] = b;
     }
   }
 
-  return unique;
+  const bars = unique.slice(-Math.min(500, Math.max(30, limit)));
+
+  barsCache.set(key, { at: Date.now(), bars });
+
+  return bars;
 }
 
 /* INDICATORS */
@@ -127,7 +180,7 @@ function ema(values, period) {
   return v;
 }
 
-function rsi(values, period = 14) {
+function rsi(values, period = RSI_PERIOD) {
   if (!Array.isArray(values) || values.length <= period) return null;
 
   let gain = 0;
@@ -144,7 +197,6 @@ function rsi(values, period = 14) {
 
   for (let i = period + 1; i < values.length; i++) {
     const d = values[i] - values[i - 1];
-
     ag = (ag * (period - 1) + Math.max(d, 0)) / period;
     al = (al * (period - 1) + Math.max(-d, 0)) / period;
   }
@@ -154,7 +206,7 @@ function rsi(values, period = 14) {
   return 100 - 100 / (1 + ag / al);
 }
 
-function atr(bars, period = 14) {
+function atr(bars, period = ATR_PERIOD) {
   if (!Array.isArray(bars) || bars.length <= period) return null;
 
   const ranges = [];
@@ -163,13 +215,11 @@ function atr(bars, period = 14) {
     const b = bars[i];
     const p = bars[i - 1];
 
-    ranges.push(
-      Math.max(
-        b.high - b.low,
-        Math.abs(b.high - p.close),
-        Math.abs(b.low - p.close)
-      )
-    );
+    ranges.push(Math.max(
+      b.high - b.low,
+      Math.abs(b.high - p.close),
+      Math.abs(b.low - p.close)
+    ));
   }
 
   let v = ranges.slice(0, period)
@@ -205,26 +255,21 @@ async function checkHighImpactNews(symbol) {
     };
   }
 
+  const cached = newsCache.get(symbol);
+
+  if (cached && Date.now() - cached.at < 30000) {
+    return cached.value;
+  }
+
   try {
     const url =
       'https://tickatlas.com/v1/calendar?impact=high&prev_hours=2&next_hours=72&limit=500';
 
-    const response = await fetch(url, {
-      headers: {
-        'X-API-Key': TICKATLAS_API_KEY,
-        Accept: 'application/json'
-      }
+    const json = await fetchJson(url, {
+      'X-API-Key': TICKATLAS_API_KEY,
+      Accept: 'application/json'
     });
 
-    if (!response.ok) {
-      return {
-        blocked: true,
-        reason: `TickAtlas HTTP ${response.status}`,
-        verified: false
-      };
-    }
-
-    const json = await response.json();
     const events = json?.data?.events;
 
     if (!Array.isArray(events)) {
@@ -239,13 +284,13 @@ async function checkHighImpactNews(symbol) {
     const now = Date.now();
 
     const event = events.find(e => {
-      if (!currencies.includes(
-        String(e.currency || '').toUpperCase()
-      )) return false;
+      if (!currencies.includes(String(e.currency || '').toUpperCase())) {
+        return false;
+      }
 
-      if (
-        String(e.impact || '').toLowerCase() !== 'high'
-      ) return false;
+      if (String(e.impact || '').toLowerCase() !== 'high') {
+        return false;
+      }
 
       const t = Date.parse(e.datetime);
 
@@ -253,22 +298,23 @@ async function checkHighImpactNews(symbol) {
 
       const delta = (t - now) / 60000;
 
-      return (
-        delta >= -NEWS_AFTER_MIN &&
-        delta <= NEWS_BEFORE_MIN
-      );
+      return delta >= -NEWS_AFTER_MIN && delta <= NEWS_BEFORE_MIN;
     });
 
-    return {
+    const value = {
       blocked: Boolean(event),
       reason: event?.event || null,
       verified: true
     };
 
-  } catch (_) {
+    newsCache.set(symbol, { at: Date.now(), value });
+
+    return value;
+
+  } catch (e) {
     return {
       blocked: true,
-      reason: 'TickAtlas request failed',
+      reason: `TickAtlas unavailable: ${e.message}`,
       verified: false
     };
   }
@@ -287,13 +333,13 @@ function findPivots(bars, endIndex = bars.length - 1, strength = 2) {
 
     for (let j = 1; j <= strength; j++) {
       if (
-        bars[i].high <= bars[i - j].high ||
-        bars[i].high <= bars[i + j].high
+        bars[i].high <= bars[i-j].high ||
+        bars[i].high <= bars[i+j].high
       ) isHigh = false;
 
       if (
-        bars[i].low >= bars[i - j].low ||
-        bars[i].low >= bars[i + j].low
+        bars[i].low >= bars[i-j].low ||
+        bars[i].low >= bars[i+j].low
       ) isLow = false;
     }
 
@@ -305,9 +351,7 @@ function findPivots(bars, endIndex = bars.length - 1, strength = 2) {
 }
 
 function analyzeStructure(bars, endIndex = bars.length - 1) {
-  const pivots = findPivots(bars, endIndex, 2);
-  const highs = pivots.highs;
-  const lows = pivots.lows;
+  const { highs, lows } = findPivots(bars, endIndex, 2);
   const last = bars[endIndex];
 
   if (!last || highs.length < 2 || lows.length < 2) {
@@ -326,10 +370,10 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
     };
   }
 
-  const h1 = highs[highs.length - 1];
-  const h0 = highs[highs.length - 2];
-  const l1 = lows[lows.length - 1];
-  const l0 = lows[lows.length - 2];
+  const h1 = highs.at(-1);
+  const h0 = highs.at(-2);
+  const l1 = lows.at(-1);
+  const l0 = lows.at(-2);
 
   const higherHigh = h1.price > h0.price;
   const higherLow = l1.price > l0.price;
@@ -338,13 +382,11 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
 
   const trend =
     higherHigh && higherLow ? 'BULLISH' :
-    lowerHigh && lowerLow ? 'BEARISH' :
-    'RANGING';
+    lowerHigh && lowerLow ? 'BEARISH' : 'RANGING';
 
   const bos =
     last.close > h1.price ? 'BULLISH' :
-    last.close < l1.price ? 'BEARISH' :
-    'NONE';
+    last.close < l1.price ? 'BEARISH' : 'NONE';
 
   let choch = 'NONE';
 
@@ -356,16 +398,7 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
     choch = 'BULLISH';
   }
 
-  const equalTolerance = Math.max(
-    Math.abs(last.close) * 0.0005,
-    0.00000001
-  );
-
-  const equalHighs =
-    Math.abs(h1.price - h0.price) <= equalTolerance;
-
-  const equalLows =
-    Math.abs(l1.price - l0.price) <= equalTolerance;
+  const tol = Math.max(Math.abs(last.close) * 0.0005, 1e-8);
 
   return {
     trend,
@@ -377,16 +410,14 @@ function analyzeStructure(bars, endIndex = bars.length - 1) {
     lowerLow,
     lastHigh: h1.price,
     lastLow: l1.price,
-    equalHighs,
-    equalLows,
+    equalHighs: Math.abs(h1.price - h0.price) <= tol,
+    equalLows: Math.abs(l1.price - l0.price) <= tol,
     sweepHigh: last.high > h1.price && last.close < h1.price,
     sweepLow: last.low < l1.price && last.close > l1.price,
     support: l1.price,
     resistance: h1.price
   };
 }
-
-/* CANDLE CONFIRMATION */
 
 function candleAnalysis(bars) {
   if (bars.length < 3) {
@@ -398,65 +429,65 @@ function candleAnalysis(bars) {
     };
   }
 
-  const p = bars[bars.length - 2];
-  const c = bars[bars.length - 1];
+  const p = bars.at(-2);
+  const c = bars.at(-1);
 
   const body = Math.abs(c.close - c.open);
-  const range = Math.max(c.high - c.low, 0.00000001);
-  const upperWick = c.high - Math.max(c.open, c.close);
-  const lowerWick = Math.min(c.open, c.close) - c.low;
+  const range = Math.max(c.high - c.low, 1e-8);
+  const upper = c.high - Math.max(c.open, c.close);
+  const lower = Math.min(c.open, c.close) - c.low;
 
-  const bullishEngulfing =
+  const bullEngulf =
     p.close < p.open &&
     c.close > c.open &&
     c.open <= p.close &&
     c.close >= p.open;
 
-  const bearishEngulfing =
+  const bearEngulf =
     p.close > p.open &&
     c.close < c.open &&
     c.open >= p.close &&
     c.close <= p.open;
 
-  const bullishRejection =
-    lowerWick > body * 2 &&
-    lowerWick > upperWick * 1.5 &&
+  const bullReject =
+    lower > body * 2 &&
+    lower > upper * 1.5 &&
     c.close > c.open;
 
-  const bearishRejection =
-    upperWick > body * 2 &&
-    upperWick > lowerWick * 1.5 &&
+  const bearReject =
+    upper > body * 2 &&
+    upper > lower * 1.5 &&
     c.close < c.open;
-
-  const bullish = bullishEngulfing || bullishRejection;
-  const bearish = bearishEngulfing || bearishRejection;
 
   let pattern = 'NONE';
 
-  if (bullishEngulfing) pattern = 'BULLISH ENGULFING';
-  else if (bearishEngulfing) pattern = 'BEARISH ENGULFING';
-  else if (bullishRejection) pattern = 'BULLISH REJECTION';
-  else if (bearishRejection) pattern = 'BEARISH REJECTION';
+  if (bullEngulf) pattern = 'BULLISH ENGULFING';
+  else if (bearEngulf) pattern = 'BEARISH ENGULFING';
+  else if (bullReject) pattern = 'BULLISH REJECTION';
+  else if (bearReject) pattern = 'BEARISH REJECTION';
 
-  const previous = bars.slice(-15, -1);
-  const averageRange = previous.reduce(
+  const prev = bars.slice(-15, -1);
+
+  const avg = prev.reduce(
     (sum, b) => sum + b.high - b.low,
     0
-  ) / Math.max(1, previous.length);
+  ) / Math.max(1, prev.length);
 
   const displacement =
-    body > averageRange * 1.2 && body / range >= 0.65
+    body > avg * 1.2 && body / range >= 0.65
       ? (c.close > c.open ? 'BULLISH' : 'BEARISH')
       : 'NONE';
 
-  return { pattern, bullish, bearish, displacement };
+  return {
+    pattern,
+    bullish: bullEngulf || bullReject,
+    bearish: bearEngulf || bearReject,
+    displacement
+  };
 }
 
-/* FAIR VALUE GAP
-   A gap must form before the latest candle.
-   The latest candle must return to the previously formed gap
-   before it can be called a retest.
-*/
+/* FVG: gap formed by candle C against candle A; candle B is displacement.
+   A later candle must overlap the gap to qualify as a retest. */
 
 function analyzeFVG(bars, lookback = 30) {
   const n = bars.length;
@@ -472,62 +503,48 @@ function analyzeFVG(bars, lookback = 30) {
   }
 
   const latest = bars[n - 1];
-
-  // Search previously formed gaps, never treating the
-  // formation candle itself as a retest.
   const start = Math.max(2, n - lookback);
 
   for (let i = n - 2; i >= start; i--) {
-    const left = bars[i - 2];
-    const middle = bars[i];
-    const formation = bars[i];
+    const a = bars[i - 2];
+    const middle = bars[i - 1];
+    const c = bars[i];
 
-    if (formation.low > left.high) {
-      const low = left.high;
-      const high = formation.low;
+    if (c.low > a.high) {
+      const low = a.high;
+      const high = c.low;
 
-      // A later candle must overlap the gap.
-      const retest =
-        latest.low <= high &&
-        latest.high >= low;
-
-      if (retest) {
+      if (latest.low <= high && latest.high >= low) {
         return {
           direction: 'BULLISH',
           low,
           high,
           retest: true,
-          formedAt: formation.time,
+          formedAt: c.time,
           middleDisplacement: middle.close > middle.open
         };
       }
     }
 
-    if (formation.high < left.low) {
-      const low = formation.high;
-      const high = left.low;
+    if (c.high < a.low) {
+      const low = c.high;
+      const high = a.low;
 
-      const retest =
-        latest.high >= low &&
-        latest.low <= high;
-
-      if (retest) {
+      if (latest.high >= low && latest.low <= high) {
         return {
           direction: 'BEARISH',
           low,
           high,
           retest: true,
-          formedAt: formation.time,
+          formedAt: c.time,
           middleDisplacement: middle.close < middle.open
         };
       }
     }
   }
 
-  // Check whether the latest candle itself has just formed
-  // a new gap. It is not a retest.
   const a = bars[n - 3];
-  const b = bars[n - 2];
+  const middle = bars[n - 2];
   const c = bars[n - 1];
 
   if (c.low > a.high) {
@@ -537,7 +554,7 @@ function analyzeFVG(bars, lookback = 30) {
       high: c.low,
       retest: false,
       formedAt: c.time,
-      middleDisplacement: b.close > b.open
+      middleDisplacement: middle.close > middle.open
     };
   }
 
@@ -548,7 +565,7 @@ function analyzeFVG(bars, lookback = 30) {
       high: a.low,
       retest: false,
       formedAt: c.time,
-      middleDisplacement: b.close < b.open
+      middleDisplacement: middle.close < middle.open
     };
   }
 
@@ -561,7 +578,7 @@ function analyzeFVG(bars, lookback = 30) {
   };
 }
 
-/* SIGNAL SCORING */
+/* SIGNAL SCORE */
 
 function calculateScore(
   side,
@@ -577,18 +594,15 @@ function calculateScore(
   let score = 0;
 
   if (h1Trend === side) {
-    score += 1;
+    score++;
     reasons.push('H1 EMA200 direction agrees');
   }
 
-  if (
-    structure.bos === side ||
-    structure.choch === side
-  ) {
+  if (structure.bos === side || structure.choch === side) {
     score += 2;
     reasons.push('M15 BOS / CHoCH confirms direction');
   } else if (structure.trend === side) {
-    score += 1;
+    score++;
     reasons.push('M15 swing structure agrees');
   }
 
@@ -612,17 +626,17 @@ function calculateScore(
     (side === 'BULLISH' && nearSupport) ||
     (side === 'BEARISH' && nearResistance)
   ) {
-    score += 1;
+    score++;
     reasons.push('Price near aligned support / resistance');
   }
 
   if (candle.displacement === side) {
-    score += 1;
+    score++;
     reasons.push('M5 displacement');
   }
 
   if (fvg.direction === side && fvg.retest) {
-    score += 1;
+    score++;
     reasons.push('M5 fair-value gap retest');
   }
 
@@ -630,7 +644,7 @@ function calculateScore(
     (side === 'BULLISH' && candle.bullish) ||
     (side === 'BEARISH' && candle.bearish)
   ) {
-    score += 1;
+    score++;
     reasons.push('M5 candlestick confirmation');
   }
 
@@ -638,17 +652,15 @@ function calculateScore(
     (side === 'BULLISH' && rsiValue > 50 && rsiValue < 75) ||
     (side === 'BEARISH' && rsiValue < 50 && rsiValue > 25)
   ) {
-    score += 1;
+    score++;
     reasons.push('RSI 14 confirms momentum');
   }
 
   return { score, maximumScore: 10, reasons };
 }
 
-/* SIGNAL GENERATOR */
-
-function makeSignal(bars5, bars15, bars1h, symbol, news) {
-  const lastBar = bars5.at(-1);
+function makeSignal(b5, b15, b1h, symbol, news, feed) {
+  const last = b5.at(-1);
 
   const base = {
     symbol,
@@ -663,7 +675,7 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     maximumScore: 10,
     minimumScore: MIN_SCORE,
     reasons: [],
-    price: lastBar?.close ?? null,
+    price: last?.close ?? null,
     rsi: null,
     atr: null,
     entry: null,
@@ -674,99 +686,80 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     newsBlocked: news.blocked,
     newsReason: news.reason,
     newsVerified: news.verified,
-    barTime: lastBar?.time ?? null,
+    barTime: last?.time ?? null,
     updated: new Date().toISOString(),
     execution: 'SIGNAL + MANUAL APPROVAL ONLY',
     candles: {
-      M5: bars5.length,
-      M15: bars15.length,
-      H1: bars1h.length
-    }
+      M5: b5.length,
+      M15: b15.length,
+      H1: b1h.length
+    },
+    feed
   };
 
-  if (bars5.length < 35 || bars15.length < 30) {
+  if (!feed.ok) {
+    return { ...base, reasons: feed.reasons };
+  }
+
+  if (b5.length < 35 || b15.length < 30) {
     return {
       ...base,
       reasons: ['Insufficient M5/M15 candles']
     };
   }
 
-  if (bars1h.length < EMA_PERIOD) {
+  if (b1h.length < EMA_PERIOD) {
     return {
       ...base,
-      reasons: [
-        `Insufficient closed H1 candles for EMA ${EMA_PERIOD}`,
-        'Signal remains WAIT until enough H1 history is available'
-      ]
+      reasons: [`Insufficient closed H1 candles for EMA ${EMA_PERIOD}`]
     };
   }
 
-  const closes5 = bars5.map(b => b.close);
-  const closes1h = bars1h.map(b => b.close);
+  const closes5 = b5.map(b => b.close);
+  const closes1h = b1h.map(b => b.close);
 
-  const currentRSI = rsi(closes5);
-  const currentATR = atr(bars5);
-  const h1EMA = ema(closes1h, EMA_PERIOD);
+  const rv = rsi(closes5);
+  const av = atr(b5);
+  const e = ema(closes1h, EMA_PERIOD);
   const price = closes5.at(-1);
 
-  if (
-    ![currentRSI, currentATR, h1EMA, price].every(Number.isFinite) ||
-    currentATR <= 0
-  ) {
+  if (![rv, av, e, price].every(Number.isFinite) || av <= 0) {
     return {
       ...base,
       reasons: ['Indicator calculation incomplete']
     };
   }
 
-  const h1Close = bars1h.at(-1).close;
+  const h1Close = b1h.at(-1).close;
 
   const h1Trend =
-    h1Close > h1EMA ? 'BULLISH' :
-    h1Close < h1EMA ? 'BEARISH' :
-    'NEUTRAL';
+    h1Close > e ? 'BULLISH' :
+    h1Close < e ? 'BEARISH' : 'NEUTRAL';
 
-  const structure = analyzeStructure(bars15);
-  const candle = candleAnalysis(bars5);
-  const fvg = analyzeFVG(bars5);
+  const structure = analyzeStructure(b15);
+  const candle = candleAnalysis(b5);
+  const fvg = analyzeFVG(b5);
 
-  const buyScore = calculateScore(
-    'BULLISH',
-    h1Trend,
-    structure,
-    candle,
-    fvg,
-    currentRSI,
-    price,
-    currentATR
+  const buy = calculateScore(
+    'BULLISH', h1Trend, structure, candle, fvg, rv, price, av
   );
 
-  const sellScore = calculateScore(
-    'BEARISH',
-    h1Trend,
-    structure,
-    candle,
-    fvg,
-    currentRSI,
-    price,
-    currentATR
+  const sell = calculateScore(
+    'BEARISH', h1Trend, structure, candle, fvg, rv, price, av
   );
 
-  const volatile = currentATR / price >= 0.0005;
+  const volatile = av / price >= 0.0005;
 
   let signal = 'WAIT';
   let chosen = null;
 
   if (!news.blocked && news.verified && volatile) {
-    if (h1Trend === 'BULLISH' && buyScore.score >= MIN_SCORE) {
+    if (h1Trend === 'BULLISH' && buy.score >= MIN_SCORE) {
       signal = 'BUY';
-      chosen = buyScore;
-    } else if (
-      h1Trend === 'BEARISH' &&
-      sellScore.score >= MIN_SCORE
-    ) {
+      chosen = buy;
+    } else if (h1Trend === 'BEARISH' && sell.score >= MIN_SCORE) {
       signal = 'SELL';
-      chosen = sellScore;
+      chosen = sell;
     }
   }
 
@@ -776,29 +769,25 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
 
   if (signal === 'BUY') {
     entry = price;
-    stopLoss = entry - 1.5 * currentATR;
-    takeProfit = entry + 2 * currentATR;
+    stopLoss = entry - 1.5 * av;
+    takeProfit = entry + 2 * av;
   }
 
   if (signal === 'SELL') {
     entry = price;
-    stopLoss = entry + 1.5 * currentATR;
-    takeProfit = entry - 2 * currentATR;
+    stopLoss = entry + 1.5 * av;
+    takeProfit = entry - 2 * av;
   }
 
-  let reasons;
-
-  if (chosen) {
-    reasons = chosen.reasons;
-  } else if (!news.verified || news.blocked) {
-    reasons = ['News protection: trading blocked or not verified'];
-  } else if (!volatile) {
-    reasons = ['ATR volatility filter not satisfied'];
-  } else if (h1Trend === 'NEUTRAL') {
-    reasons = ['H1 trend is neutral'];
-  } else {
-    reasons = [`Confirmation score below ${MIN_SCORE}/10`];
-  }
+  let reasons = chosen
+    ? chosen.reasons.slice()
+    : (!news.verified || news.blocked)
+      ? ['News protection: trading blocked or not verified']
+      : !volatile
+        ? ['ATR volatility filter not satisfied']
+        : h1Trend === 'NEUTRAL'
+          ? ['H1 trend is neutral']
+          : [`Confirmation score below ${MIN_SCORE}/10`];
 
   if (!news.verified) {
     reasons.push('News could not be verified: fail-closed WAIT');
@@ -809,7 +798,7 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     signal,
     trend: structure.trend,
     h1Trend,
-    h1EMA200: Number(h1EMA.toFixed(6)),
+    h1EMA200: Number(e.toFixed(6)),
     structure,
     liquidity: {
       equalHighs: structure.equalHighs,
@@ -820,17 +809,15 @@ function makeSignal(bars5, bars15, bars1h, symbol, news) {
     candlePattern: candle.pattern,
     displacement: candle.displacement,
     fvg,
-    score: chosen
-      ? chosen.score
-      : Math.max(buyScore.score, sellScore.score),
+    score: chosen ? chosen.score : Math.max(buy.score, sell.score),
     reasons,
     price,
-    rsi: Number(currentRSI.toFixed(2)),
-    atr: Number(currentATR.toFixed(6)),
+    rsi: Number(rv.toFixed(2)),
+    atr: Number(av.toFixed(6)),
     entry,
     stopLoss,
     takeProfit,
-    barTime: lastBar.time
+    barTime: last.time
   };
 }
 
@@ -842,40 +829,51 @@ async function getSignal(symbol) {
     getBars('1H', symbol, 300)
   ]);
 
-  const signal = makeSignal(b5, b15, b1h, symbol, news);
+  const checks = [
+    freshness(b5, '5M'),
+    freshness(b15, '15M'),
+    freshness(b1h, '1H')
+  ];
+
+  const feed = {
+    ok: checks.every(x => x.ok),
+    checks,
+    reasons: checks.filter(x => !x.ok).map(x => x.reason)
+  };
+
+  const signal = makeSignal(b5, b15, b1h, symbol, news, feed);
 
   updatePaperTrade(signal, b5);
 
   return signal;
 }
 
-/* PAPER TRADE TRACKER */
+/* PAPER TRACKER: queue at signal close, fill at next closed candle's OPEN. */
 
 function updatePaperTrade(signal, bars) {
-  const key = signal.symbol;
+  const symbol = signal.symbol;
 
   const active = paperTrades.find(
-    t => t.symbol === key && t.status === 'OPEN'
+    t => t.symbol === symbol && t.status === 'OPEN'
   );
 
   if (active) {
-    const unseen = bars.filter(
-      b => b.time > active.lastCheckedBarTime
-    );
+    for (const b of bars.filter(
+      x => x.time >= active.entryBarTime &&
+           x.time > active.lastCheckedBarTime
+    )) {
+      const hitSL =
+        active.side === 'BUY'
+          ? b.low <= active.sl
+          : b.high >= active.sl;
 
-    for (const b of unseen) {
-      const hitSL = active.side === 'BUY'
-        ? b.low <= active.sl
-        : b.high >= active.sl;
-
-      const hitTP = active.side === 'BUY'
-        ? b.high >= active.tp
-        : b.low <= active.tp;
+      const hitTP =
+        active.side === 'BUY'
+          ? b.high >= active.tp
+          : b.low <= active.tp;
 
       if (hitSL || hitTP) {
-        const outcome = hitSL ? 'LOSS' : 'WIN';
-
-        active.status = outcome;
+        active.status = hitSL ? 'LOSS' : 'WIN';
         active.exit = hitSL ? active.sl : active.tp;
         active.closedAt = new Date().toISOString();
         active.exitBarTime = b.time;
@@ -887,32 +885,81 @@ function updatePaperTrade(signal, bars) {
     }
   }
 
-  if (signal.signal === 'WAIT' || !signal.entry) return;
+  const pending = pendingPaper.get(symbol);
+
+  if (pending) {
+    const entryBar = bars.find(b => b.time > pending.barTime);
+
+    if (
+      entryBar &&
+      !paperTrades.some(t => t.symbol === symbol && t.status === 'OPEN')
+    ) {
+      const entry = entryBar.open;
+      const risk = 1.5 * pending.atr;
+      const reward = 2 * pending.atr;
+      const side = pending.signal;
+
+      const trade = {
+        id: `${symbol}-${pending.barTime}`,
+        symbol,
+        side,
+        entry,
+        sl: side === 'BUY' ? entry - risk : entry + risk,
+        tp: side === 'BUY' ? entry + reward : entry - reward,
+        score: pending.score,
+        status: 'OPEN',
+        openedAt: new Date(entryBar.time).toISOString(),
+        signalBarTime: pending.barTime,
+        entryBarTime: entryBar.time,
+        lastCheckedBarTime: entryBar.time
+      };
+
+      paperTrades.push(trade);
+      pendingPaper.delete(symbol);
+
+      const hitSL =
+        side === 'BUY'
+          ? entryBar.low <= trade.sl
+          : entryBar.high >= trade.sl;
+
+      const hitTP =
+        side === 'BUY'
+          ? entryBar.high >= trade.tp
+          : entryBar.low <= trade.tp;
+
+      if (hitSL || hitTP) {
+        trade.status = hitSL ? 'LOSS' : 'WIN';
+        trade.exit = hitSL ? trade.sl : trade.tp;
+        trade.closedAt = new Date().toISOString();
+        trade.exitBarTime = entryBar.time;
+      }
+    }
+  }
 
   if (
-    paperTrades.some(
-      t => t.symbol === key && t.status === 'OPEN'
-    )
+    signal.signal === 'WAIT' ||
+    !signal.entry ||
+    !signal.feed?.ok ||
+    !signal.newsVerified ||
+    signal.newsBlocked
   ) return;
 
-  const last = lastPaperSignal.get(key);
+  if (paperTrades.some(t => t.symbol === symbol && t.status === 'OPEN')) {
+    return;
+  }
 
-  if (last === signal.barTime) return;
+  if (
+    pendingPaper.has(symbol) ||
+    lastPaperSignal.get(symbol) === signal.barTime
+  ) return;
 
-  lastPaperSignal.set(key, signal.barTime);
+  lastPaperSignal.set(symbol, signal.barTime);
 
-  paperTrades.push({
-    id: `${key}-${signal.barTime}`,
-    symbol: key,
-    side: signal.signal,
-    entry: signal.entry,
-    sl: signal.stopLoss,
-    tp: signal.takeProfit,
-    score: signal.score,
-    status: 'OPEN',
-    openedAt: new Date().toISOString(),
+  pendingPaper.set(symbol, {
+    signal: signal.signal,
     barTime: signal.barTime,
-    lastCheckedBarTime: signal.barTime
+    atr: signal.atr,
+    score: signal.score
   });
 
   if (paperTrades.length > MAX_LOG) {
@@ -920,22 +967,14 @@ function updatePaperTrade(signal, bars) {
   }
 }
 
-/* PERFORMANCE METRICS
-   Uses each trade's actual entry, SL and TP to calculate R.
-   Open trades are excluded from closed-trade performance.
-*/
+/* PERFORMANCE */
 
 function tradeR(t) {
   const risk = Math.abs(t.entry - t.sl);
 
   if (!Number.isFinite(risk) || risk <= 0) return 0;
-
   if (t.status === 'LOSS') return -1;
-
-  if (t.status === 'WIN') {
-    const reward = Math.abs(t.tp - t.entry);
-    return reward / risk;
-  }
+  if (t.status === 'WIN') return Math.abs(t.tp - t.entry) / risk;
 
   return 0;
 }
@@ -946,7 +985,6 @@ function metrics(trades) {
   );
 
   const open = trades.filter(t => t.status === 'OPEN').length;
-
   const wins = closed.filter(t => t.status === 'WIN').length;
   const losses = closed.filter(t => t.status === 'LOSS').length;
 
@@ -956,8 +994,8 @@ function metrics(trades) {
   let peak = 0;
   let maxDD = 0;
 
-  for (const value of returns) {
-    equity += value;
+  for (const v of returns) {
+    equity += v;
     peak = Math.max(peak, equity);
     maxDD = Math.max(maxDD, peak - equity);
   }
@@ -967,8 +1005,7 @@ function metrics(trades) {
     .reduce((a, b) => a + b, 0);
 
   const grossLoss = Math.abs(
-    returns.filter(v => v < 0)
-      .reduce((a, b) => a + b, 0)
+    returns.filter(v => v < 0).reduce((a, b) => a + b, 0)
   );
 
   const netR = returns.reduce((a, b) => a + b, 0);
@@ -978,20 +1015,16 @@ function metrics(trades) {
     open,
     wins,
     losses,
-
     winRate: closed.length
       ? Number((wins / closed.length * 100).toFixed(2))
       : null,
-
     profitFactor: grossLoss > 0
       ? Number((grossProfit / grossLoss).toFixed(3))
       : grossProfit > 0 ? null : 0,
-
     grossProfitR: Number(grossProfit.toFixed(4)),
     grossLossR: Number(grossLoss.toFixed(4)),
     netR: Number(netR.toFixed(4)),
     maxDrawdownR: Number(maxDD.toFixed(4)),
-
     expectancyR: closed.length
       ? Number((netR / closed.length).toFixed(4))
       : null
@@ -1000,22 +1033,11 @@ function metrics(trades) {
 
 function metricsBySymbol(trades) {
   return Object.fromEntries(
-    SYMBOLS.map(symbol => [
-      symbol,
-      metrics(trades.filter(t => t.symbol === symbol))
-    ])
+    SYMBOLS.map(s => [s, metrics(trades.filter(t => t.symbol === s))])
   );
 }
 
-/* HISTORICAL BACKTEST
-   1. Signal is calculated after the M5 candle closes.
-   2. M15/H1 history includes only candles closed by that time.
-   3. Entry is the NEXT M5 candle OPEN.
-   4. SL and TP use ATR from the signal candle.
-   5. SL wins if SL and TP are touched in the same candle.
-   6. No overlapping positions are counted.
-   7. Unfinished positions are reported as OPEN.
-*/
+/* HISTORICAL BACKTEST */
 
 function backtest(b5, b15, b1h, symbol) {
   const trades = [];
@@ -1023,9 +1045,8 @@ function backtest(b5, b15, b1h, symbol) {
   let skippedWhileInTrade = 0;
 
   for (let i = 35; i < b5.length - 1; i++) {
-    const signalBar = b5[i];
-    const signalCloseTime =
-      signalBar.time + INTERVALS['5M'];
+    const bar = b5[i];
+    const signalCloseTime = bar.time + INTERVALS['5M'];
 
     const hist5 = b5.slice(0, i + 1);
 
@@ -1037,34 +1058,33 @@ function backtest(b5, b15, b1h, symbol) {
       b => b.time + INTERVALS['1H'] <= signalCloseTime
     );
 
-    if (
-      hist15.length < 30 ||
-      hist1h.length < EMA_PERIOD
-    ) continue;
+    if (hist15.length < 30 || hist1h.length < EMA_PERIOD) continue;
 
-    // Historical news is deliberately not simulated.
-    // This is disclosed in the backtest report.
-    const historicalNews = {
-      blocked: false,
-      verified: true,
-      reason: 'Historical news filter not simulated'
+    const feedChecks = [
+      freshness(hist5, '5M', signalCloseTime),
+      freshness(hist15, '15M', signalCloseTime),
+      freshness(hist1h, '1H', signalCloseTime)
+    ];
+
+    const feed = {
+      ok: feedChecks.every(x => x.ok),
+      checks: feedChecks,
+      reasons: feedChecks.filter(x => !x.ok).map(x => x.reason)
     };
 
-    const s = makeSignal(
-      hist5,
-      hist15,
-      hist1h,
-      symbol,
-      historicalNews
-    );
+    const news = {
+      blocked: false,
+      verified: true,
+      reason: 'Historical news not simulated'
+    };
+
+    const s = makeSignal(hist5, hist15, hist1h, symbol, news, feed);
 
     if (!['BUY', 'SELL'].includes(s.signal)) continue;
 
     signalsFound++;
 
     const side = s.signal;
-
-    // The next M5 candle's OPEN is the simulated entry.
     const entryBar = b5[i + 1];
     const entry = entryBar.open;
 
@@ -1072,9 +1092,7 @@ function backtest(b5, b15, b1h, symbol) {
     const rewardDistance = 2 * s.atr;
 
     if (
-      !Number.isFinite(entry) ||
-      !Number.isFinite(riskDistance) ||
-      !Number.isFinite(rewardDistance) ||
+      ![entry, riskDistance, rewardDistance].every(Number.isFinite) ||
       riskDistance <= 0
     ) continue;
 
@@ -1091,23 +1109,21 @@ function backtest(b5, b15, b1h, symbol) {
     let exitTime = null;
     let exitIndex = b5.length - 1;
 
-    // Start checking from the entry candle itself.
     for (let j = i + 1; j < b5.length; j++) {
-      const bar = b5[j];
+      const x = b5[j];
 
       const hitSL = side === 'BUY'
-        ? bar.low <= sl
-        : bar.high >= sl;
+        ? x.low <= sl
+        : x.high >= sl;
 
       const hitTP = side === 'BUY'
-        ? bar.high >= tp
-        : bar.low <= tp;
+        ? x.high >= tp
+        : x.low <= tp;
 
       if (hitSL || hitTP) {
-        // Conservative rule when both are touched.
         result = hitSL ? 'LOSS' : 'WIN';
         exit = hitSL ? sl : tp;
-        exitTime = bar.time;
+        exitTime = x.time;
         exitIndex = j;
         break;
       }
@@ -1125,10 +1141,8 @@ function backtest(b5, b15, b1h, symbol) {
       status: result,
       exit,
       openedAt: new Date(entryBar.time).toISOString(),
-      signalAt: new Date(signalBar.time).toISOString(),
-      closedAt: exitTime
-        ? new Date(exitTime).toISOString()
-        : null,
+      signalAt: new Date(bar.time).toISOString(),
+      closedAt: exitTime ? new Date(exitTime).toISOString() : null,
       exitBarTime: exitTime,
       rMultiple: result === 'OPEN'
         ? null
@@ -1137,52 +1151,33 @@ function backtest(b5, b15, b1h, symbol) {
           : -1
     });
 
-    if (result === 'OPEN') {
-      // The remaining historical window cannot close this trade.
-      // No later trades are counted after this unfinished position.
-      break;
-    }
+    if (result === 'OPEN') break;
 
-    // Do not allow another signal while this position was open.
-    const skipped = Math.max(0, exitIndex - i - 1);
-    skippedWhileInTrade += skipped;
-
-    // The next iteration begins after the exit candle.
+    skippedWhileInTrade += Math.max(0, exitIndex - i - 1);
     i = exitIndex;
   }
 
   const stats = metrics(trades);
-
-  const closedTrades = trades.filter(
-    t => t.status !== 'OPEN'
-  );
+  const closed = trades.filter(t => t.status !== 'OPEN');
 
   return {
-    strategy:
-      'H1 EMA200 + M15 STRUCTURE/LIQUIDITY + M5 CONFIRMATION',
-
+    strategy: 'H1 EMA200 + M15 STRUCTURE/LIQUIDITY + M5 CONFIRMATION',
     symbol,
-
     period: {
-      from: b5[0]
-        ? new Date(b5[0].time).toISOString()
-        : null,
-      to: b5.at(-1)
-        ? new Date(b5.at(-1).time).toISOString()
-        : null
+      from: b5[0] ? new Date(b5[0].time).toISOString() : null,
+      to: b5.at(-1) ? new Date(b5.at(-1).time).toISOString() : null
     },
-
     bars: {
       M5: b5.length,
       M15: b15.length,
       H1: b1h.length
     },
-
     minimumScore: MIN_SCORE,
     emaPeriod: EMA_PERIOD,
-
+    signalsFound,
+    skippedWhileInTrade,
     executionModel: {
-      signal: 'After M5 candle close',
+      signal: 'After M5 close',
       entry: 'Next M5 candle open',
       stopLoss: '1.5 x signal ATR',
       takeProfit: '2.0 x signal ATR',
@@ -1190,47 +1185,33 @@ function backtest(b5, b15, b1h, symbol) {
       overlappingTrades: 'Prevented',
       unfinishedTrades: 'Reported as OPEN'
     },
-
-    signalsFound,
-    skippedWhileInTrade,
-
     historicalNewsTested: false,
-
     disclaimer:
-      'This tests only the returned candle window. Historical TickAtlas news events, spread, commissions, funding, fees and slippage are not included. Entry is simulated at the next M5 candle open. If SL and TP touch in one candle, SL is counted first. A short sample is not proof of profitability.',
-
-    sampleWarning:
-      closedTrades.length < 30
-        ? 'Fewer than 30 closed trades: sample is too small for a reliable performance conclusion.'
-        : closedTrades.length < 100
-          ? 'Fewer than 100 closed trades: results remain preliminary.'
-          : 'Evaluate out-of-sample and forward paper results before considering live use.',
-
+      'Only returned candle history is tested. Historical news, spread, commissions, funding, fees and slippage are excluded. A short sample is not proof of profitability.',
+    sampleWarning: closed.length < 30
+      ? 'Fewer than 30 closed trades: sample too small for a reliable conclusion.'
+      : closed.length < 100
+        ? 'Fewer than 100 closed trades: results remain preliminary.'
+        : 'Test out-of-sample and forward paper results before considering live use.',
     ...stats,
-
     bySide: {
       BUY: metrics(trades.filter(t => t.side === 'BUY')),
       SELL: metrics(trades.filter(t => t.side === 'SELL'))
     },
-
     trades: trades.slice(-100)
   };
 }
 
-/* HEALTH */
+/* API ROUTES */
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    mode: 'SIGNAL / PAPER ONLY',
-    strategy: 'H1 EMA200 + M15 STRUCTURE + M5 ENTRY',
-    symbols: SYMBOLS,
-    ordersEnabled: false,
-    serverTime: new Date().toISOString()
-  });
-});
-
-/* NEWS TEST */
+app.get('/api/health', (req, res) => res.json({
+  ok: true,
+  mode: 'SIGNAL / PAPER ONLY',
+  strategy: 'H1 EMA200 + M15 STRUCTURE + M5 ENTRY',
+  symbols: SYMBOLS,
+  ordersEnabled: false,
+  serverTime: new Date().toISOString()
+}));
 
 app.get('/api/news-test', async (req, res) => {
   const s = validSymbol(req.query.symbol)
@@ -1262,8 +1243,6 @@ app.get('/api/news-check-test', async (req, res) => {
   });
 });
 
-/* SIGNAL */
-
 app.get('/api/signal', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
 
@@ -1289,8 +1268,6 @@ app.get('/api/signal', async (req, res) => {
   }
 });
 
-/* CANDLES */
-
 app.get('/api/candles', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
 
@@ -1300,16 +1277,19 @@ app.get('/api/candles', async (req, res) => {
 
   if (!validSymbol(symbol)) {
     return res.status(400).json({
-      error: 'Unsupported symbol'
+      error: 'Unsupported symbol',
+      bars: []
     });
   }
 
   try {
     const bars = await getBars(tf, symbol, 300);
+    const check = freshness(bars, tf);
 
     res.json({
       symbol,
       timeframe: tf,
+      freshness: check,
       bars: bars.map(b => ({
         time: Math.floor(b.time / 1000),
         open: b.open,
@@ -1326,8 +1306,6 @@ app.get('/api/candles', async (req, res) => {
     });
   }
 });
-
-/* BACKTEST */
 
 app.get('/api/backtest', async (req, res) => {
   const symbol = req.query.symbol || 'BTC/USD';
@@ -1355,31 +1333,20 @@ app.get('/api/backtest', async (req, res) => {
   }
 });
 
-/* PAPER STATISTICS */
+app.get('/api/paper', (req, res) => res.json({
+  mode: 'IN-MEMORY PAPER SIMULATION',
+  warning:
+    'Paper records reset on Render restart/redeploy. Signal is queued after M5 close and filled at the next M5 candle open. This is a simulation, not a broker execution.',
+  metrics: metrics(paperTrades),
+  bySymbol: metricsBySymbol(paperTrades),
+  pending: pendingPaper.size,
+  trades: paperTrades.slice(-100)
+}));
 
-app.get('/api/paper', (req, res) => {
-  res.json({
-    mode: 'IN-MEMORY PAPER SIMULATION',
-
-    warning:
-      'Paper records reset when Render restarts or redeploys. Polling runs when dashboard requests signals. Paper entries are simulated at the signal candle close and are not the historical backtest.',
-
-    metrics: metrics(paperTrades),
-    bySymbol: metricsBySymbol(paperTrades),
-    trades: paperTrades.slice(-100)
-  });
-});
-
-/* HISTORY */
-
-app.get('/api/history', (req, res) => {
-  res.json({
-    decisions: decisions.slice(-100),
-    paperTrades: paperTrades.slice(-100)
-  });
-});
-
-/* MANUAL DECISION LOG ONLY */
+app.get('/api/history', (req, res) => res.json({
+  decisions: decisions.slice(-100),
+  paperTrades: paperTrades.slice(-100)
+}));
 
 app.post('/api/decision', (req, res) => {
   const { symbol, decision, signal, barTime } = req.body || {};
@@ -1411,21 +1378,14 @@ app.post('/api/decision', (req, res) => {
   res.json({ ok: true, item });
 });
 
-/* =========================================================
-   UNIVERSAL SIGNAL PRO — ONE-PASTE MULTI-INSTRUMENT ALERTS
-   Scans all registered symbols.
-   BUY / SELL alerts only. No automatic trading.
-========================================================= */
+/* MULTI-INSTRUMENT SCANNER */
 
-const ALERT_SCAN_INTERVAL = 30000;
 const ALERT_CACHE_MS = 20000;
-const ALERT_MAX_CANDLE_AGE_MS = 10 * 60 * 1000;
+const ALERT_MAX_CANDLE_AGE_MS = MAX_CANDLE_AGE['5M'];
 
 let alertScanCache = null;
 let alertScanTime = 0;
 let alertScanRunning = null;
-
-/* Scan every registered instrument in small batches. */
 
 async function runUniversalAlertScan() {
   const signals = [];
@@ -1435,62 +1395,56 @@ async function runUniversalAlertScan() {
     const batch = SYMBOLS.slice(i, i + 3);
 
     const results = await Promise.allSettled(
-      batch.map(symbol => getSignal(symbol))
+      batch.map(getSignal)
     );
 
-    results.forEach((result, index) => {
-      if (result.status === 'fulfilled') {
-        const s = result.value;
-
-        const candleCloseTime =
-          Number(s.barTime) + INTERVALS['5M'];
-
-        const candleAge =
-          Date.now() - candleCloseTime;
-
-        const fresh =
-          Number.isFinite(candleAge) &&
-          candleAge >= 0 &&
-          candleAge <= ALERT_MAX_CANDLE_AGE_MS;
-
-        const validPrices = [
-          s.entry,
-          s.stopLoss,
-          s.takeProfit
-        ].every(v => Number.isFinite(Number(v)));
-
-        const eligible =
-          fresh &&
-          ['BUY', 'SELL'].includes(s.signal) &&
-          Number(s.score) >= MIN_SCORE &&
-          s.newsVerified === true &&
-          s.newsBlocked === false &&
-          validPrices &&
-          Number.isFinite(Number(s.barTime));
-
-        signals.push({
-          ...s,
-          alertEligible: eligible,
-          alertFresh: fresh,
-          alertReason: !fresh
-            ? 'Stale or unavailable M5 candle'
-            : !s.newsVerified || s.newsBlocked
-              ? 'News protection not cleared'
-              : !validPrices
-                ? 'Invalid entry or risk levels'
-                : !['BUY', 'SELL'].includes(s.signal)
-                  ? 'No qualifying signal'
-                  : Number(s.score) < MIN_SCORE
-                    ? 'Score below minimum'
-                    : 'Qualified'
-        });
-
-      } else {
+    results.forEach((r, index) => {
+      if (r.status !== 'fulfilled') {
         errors.push({
           symbol: batch[index],
-          error: result.reason?.message || 'Scan failed'
+          error: r.reason?.message || 'Scan failed'
         });
+        return;
       }
+
+      const s = r.value;
+
+      const candleClose = Number(s.barTime) + INTERVALS['5M'];
+      const age = Date.now() - candleClose;
+
+      const fresh =
+        Number.isFinite(age) &&
+        age >= -5000 &&
+        age <= ALERT_MAX_CANDLE_AGE_MS;
+
+      const pricesOK = [
+        s.entry,
+        s.stopLoss,
+        s.takeProfit
+      ].every(Number.isFinite);
+
+      const eligible =
+        fresh &&
+        s.feed?.ok === true &&
+        ['BUY', 'SELL'].includes(s.signal) &&
+        s.score >= MIN_SCORE &&
+        s.newsVerified === true &&
+        s.newsBlocked === false &&
+        pricesOK;
+
+      signals.push({
+        ...s,
+        alertEligible: eligible,
+        alertFresh: fresh,
+        alertReason:
+          !fresh ? 'Stale M5 candle' :
+          !s.feed?.ok ? 'One or more timeframe feeds stale' :
+          !s.newsVerified || s.newsBlocked ? 'News protection not cleared' :
+          !pricesOK ? 'Invalid risk levels' :
+          !['BUY', 'SELL'].includes(s.signal) ? 'No qualifying setup' :
+          s.score < MIN_SCORE ? 'Score below minimum' :
+          'Qualified'
+      });
     });
   }
 
@@ -1502,8 +1456,6 @@ async function runUniversalAlertScan() {
     errors
   };
 }
-
-/* Scanner API with cache and overlapping-request protection. */
 
 app.get('/api/signals', async (req, res) => {
   try {
@@ -1520,10 +1472,10 @@ app.get('/api/signals', async (req, res) => {
 
     if (!alertScanRunning) {
       alertScanRunning = runUniversalAlertScan()
-        .then(result => {
-          alertScanCache = result;
+        .then(v => {
+          alertScanCache = v;
           alertScanTime = Date.now();
-          return result;
+          return v;
         })
         .finally(() => {
           alertScanRunning = null;
@@ -1549,289 +1501,6 @@ app.get('/api/signals', async (req, res) => {
   }
 });
 
-/* Automatically inject the alert panel and browser code
-   into the existing dashboard. No other HTML edits needed. */
-
-const ALERT_PANEL_HTML = `
-<div class="card" id="universalAlertCard">
-  <b>ALL-INSTRUMENT BUY / SELL ALERTS</b>
-
-  <p class="muted">
-    Monitoring all registered instruments.
-    Minimum score: ${MIN_SCORE}/10.
-    News verification and candle freshness required.
-  </p>
-
-  <button id="universalEnableAlerts" class="buy">
-    ENABLE PHONE ALERTS + SOUND
-  </button>
-
-  <div id="universalAlertStatus" class="muted">
-    Scanner starting...
-  </div>
-
-  <div id="universalAlertList" class="muted">
-    No new qualifying signals.
-  </div>
-</div>
-`;
-
-const ALERT_CLIENT_SCRIPT = String.raw`
-(function () {
-  'use strict';
-
-  const alertButton =
-    document.getElementById('universalEnableAlerts');
-
-  const alertStatus =
-    document.getElementById('universalAlertStatus');
-
-  const alertList =
-    document.getElementById('universalAlertList');
-
-  if (!alertButton || !alertStatus || !alertList) return;
-
-  let enabled = false;
-  let audioContext = null;
-  let scanning = false;
-
-  let notified = new Set();
-
-  try {
-    notified = new Set(JSON.parse(
-      localStorage.getItem('universalProAlertHistory') || '[]'
-    ));
-  } catch (e) {
-    notified = new Set();
-  }
-
-  function signalKey(s) {
-    return [
-      s.symbol,
-      s.signal,
-      s.barTime
-    ].join('|');
-  }
-
-  function saveHistory() {
-    try {
-      localStorage.setItem(
-        'universalProAlertHistory',
-        JSON.stringify(Array.from(notified).slice(-300))
-      );
-    } catch (e) {}
-  }
-
-  function playSound() {
-    if (!enabled || !audioContext) return;
-    if (audioContext.state !== 'running') return;
-
-    const oscillator = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-
-    oscillator.type = 'sine';
-    oscillator.frequency.value = 850;
-
-    gain.gain.setValueAtTime(
-      0.18,
-      audioContext.currentTime
-    );
-
-    gain.gain.exponentialRampToValueAtTime(
-      0.001,
-      audioContext.currentTime + 0.7
-    );
-
-    oscillator.connect(gain);
-    gain.connect(audioContext.destination);
-
-    oscillator.start();
-    oscillator.stop(audioContext.currentTime + 0.7);
-  }
-
-  function displayAlert(s) {
-    const message =
-      s.symbol + ' — ' + s.signal +
-      ' | Entry: ' + s.entry +
-      ' | SL: ' + s.stopLoss +
-      ' | TP: ' + s.takeProfit +
-      ' | Score: ' + s.score + '/10';
-
-    const item = document.createElement('div');
-    item.className = 'stat';
-    item.style.marginTop = '8px';
-    item.textContent =
-      new Date().toLocaleTimeString() + ' — ' + message;
-
-    alertList.prepend(item);
-
-    while (alertList.children.length > 10) {
-      alertList.removeChild(alertList.lastChild);
-    }
-
-    playSound();
-
-    if (
-      'Notification' in window &&
-      Notification.permission === 'granted'
-    ) {
-      try {
-        new Notification(
-          'UNIVERSAL SIGNAL PRO — ' + s.signal,
-          {
-            body: message,
-            tag: signalKey(s),
-            requireInteraction: true
-          }
-        );
-      } catch (e) {}
-    }
-  }
-
-  async function enableAlerts() {
-    try {
-      const AudioClass =
-        window.AudioContext || window.webkitAudioContext;
-
-      if (AudioClass && !audioContext) {
-        audioContext = new AudioClass();
-      }
-
-      if (
-        audioContext &&
-        audioContext.state === 'suspended'
-      ) {
-        await audioContext.resume();
-      }
-
-      let permission = 'unsupported';
-
-      if ('Notification' in window) {
-        permission = Notification.permission;
-
-        if (permission === 'default') {
-          permission = await Notification.requestPermission();
-        }
-      }
-
-      enabled = true;
-
-      if (permission === 'granted') {
-        alertStatus.textContent =
-          'ACTIVE — phone notifications and sound enabled.';
-      } else {
-        alertStatus.textContent =
-          'ACTIVE — sound enabled; phone notifications not permitted.';
-      }
-
-      playSound();
-      scanSignals();
-
-    } catch (e) {
-      alertStatus.textContent =
-        'Activation error: ' + e.message;
-    }
-  }
-
-  async function scanSignals() {
-    if (scanning) return;
-
-    scanning = true;
-
-    try {
-      const response = await fetch('/api/signals', {
-        cache: 'no-store'
-      });
-
-      const data = await response.json();
-
-      if (!response.ok || !data.connected) {
-        throw new Error(data.error || 'Scanner unavailable');
-      }
-
-      alertStatus.textContent =
-        'SCANNING ' + data.symbolsScanned +
-        '/' + data.totalSymbols +
-        ' instruments · ' +
-        new Date(data.updated).toLocaleTimeString() +
-        (enabled ? ' · ALERTS ACTIVE' : ' · TAP TO ENABLE ALERTS');
-
-      const qualified = (data.signals || []).filter(
-        s => s.alertEligible === true
-      );
-
-      if (!enabled) {
-        if (!qualified.length && !alertList.children.length) {
-          alertList.textContent =
-            'Monitoring. No qualifying BUY/SELL signals yet.';
-        }
-        return;
-      }
-
-      for (const s of qualified) {
-        const key = signalKey(s);
-
-        if (notified.has(key)) continue;
-
-        notified.add(key);
-        saveHistory();
-        displayAlert(s);
-      }
-
-      if (!qualified.length && !alertList.children.length) {
-        alertList.textContent =
-          'No qualifying BUY/SELL signals. Monitoring continues.';
-      }
-
-    } catch (e) {
-      alertStatus.textContent =
-        'SCANNER ERROR — ' + e.message;
-
-    } finally {
-      scanning = false;
-    }
-  }
-
-  alertButton.addEventListener('click', enableAlerts);
-
-  scanSignals();
-  setInterval(scanSignals, 30000);
-
-})();
-`;
-
-/* Middleware inserts the alert interface into the existing
-   dashboard response without changing its original source. */
-
-app.use((req, res, next) => {
-  if (req.path !== '/') return next();
-
-  const originalSend = res.send;
-
-  res.send = function (body) {
-    if (
-      typeof body === 'string' &&
-      body.includes('</main>') &&
-      body.includes('</body>')
-    ) {
-      body = body.replace(
-        '</main>',
-        ALERT_PANEL_HTML + '</main>'
-      );
-
-      body = body.replace(
-        '</body>',
-        '<script>' + ALERT_CLIENT_SCRIPT +
-        '</script></body>'
-      );
-    }
-
-    return originalSend.call(this, body);
-  };
-
-  next();
-});
-
 /* MOBILE DASHBOARD */
 
 app.get('/', (req, res) => {
@@ -1840,10 +1509,8 @@ app.get('/', (req, res) => {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Universal Signal Pro</title>
-
+<title>PrimeXBT Universal Signal Pro</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.2/dist/lightweight-charts.standalone.production.js"></script>
-
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:14px;background:#0d1523;color:#edf3ff;font:14px Arial,sans-serif}
@@ -1867,101 +1534,104 @@ button{margin:4px 3px 4px 0}
 button:disabled{opacity:.5}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c5d3e8}
 @media(min-width:650px){
-.stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .stats{grid-template-columns:repeat(4,minmax(0,1fr))}
 }
 </style>
 </head>
-
 <body>
 <main class="wrap">
 
 <h2>PRIMEXBT UNIVERSAL PRO</h2>
 <div class="muted">
-Market structure + liquidity · Signal + manual approval · DEMO research
+Market structure + liquidity · Signal + manual approval · DEMO research only
 </div>
 
 <div class="card">
-<div class="muted">Market data connection</div>
-<div id="conn" class="big">Checking…</div>
+  <div class="muted">Market data connection</div>
+  <div id="conn" class="big">Checking…</div>
 
-<label>Instrument</label>
-<select id="symbol">
-${SYMBOLS.map(s => `<option>${s}</option>`).join('')}
-</select>
+  <label>Instrument</label>
+  <select id="symbol">
+    ${SYMBOLS.map(s => `<option>${s}</option>`).join('')}
+  </select>
 
-<div class="row">
-<button id="m5" class="neutral">M5 Chart</button>
-<button id="m15" class="neutral">M15 Chart</button>
-<button id="h1" class="neutral">H1 Chart</button>
-</div>
+  <div class="row">
+    <button id="m5" class="neutral">M5 Chart</button>
+    <button id="m15" class="neutral">M15 Chart</button>
+    <button id="h1" class="neutral">H1 Chart</button>
+  </div>
 
-<div id="chart"></div>
-<div class="muted" id="chartmsg">Loading candles…</div>
-</div>
-
-<div class="card">
-<div class="muted">Current signal</div>
-<div id="sig" class="big">WAIT</div>
-<div id="reason" class="muted">
-Waiting for closed candles and verified news data
-</div>
-
-<div class="stats">
-<div class="stat">H1 direction<b id="h1trend">—</b></div>
-<div class="stat">M15 structure<b id="trend">—</b></div>
-<div class="stat">Confirmation score<b id="score">—</b></div>
-<div class="stat">M5 RSI 14<b id="rsi">—</b></div>
-<div class="stat">M5 ATR 14<b id="atr">—</b></div>
-<div class="stat">Last close<b id="price">—</b></div>
-<div class="stat">Candlestick<b id="pattern">—</b></div>
-<div class="stat">Displacement<b id="displacement">—</b></div>
-<div class="stat">Liquidity sweep<b id="sweep">—</b></div>
-<div class="stat">FVG<b id="fvg">—</b></div>
-<div class="stat">Entry<b id="entry">—</b></div>
-<div class="stat">Stop loss<b id="sl">—</b></div>
-<div class="stat">Take profit<b id="tp">—</b></div>
-<div class="stat">Risk / reward<b>1 : 1.33</b></div>
-</div>
-
-<p class="muted" id="reasons"></p>
-<p class="muted" id="updated">Not updated</p>
-
-<button id="approve" class="buy">
-Approve signal (log only)
-</button>
-
-<button id="reject" class="sell">
-Reject signal (log only)
-</button>
-
-<div id="decisionmsg" class="muted"></div>
+  <div id="chart"></div>
+  <div class="muted" id="chartmsg">Loading candles…</div>
 </div>
 
 <div class="card">
-<b>Historical backtest · last available candles</b>
-<p class="muted">
-H1 EMA200 + M15 structure/liquidity + M5 entry confirmation.
-Entries use the next M5 candle open. Overlapping trades are prevented.
-Historical news and trading costs are not included.
-</p>
+  <div class="muted">Current signal</div>
+  <div id="sig" class="big">WAIT</div>
+  <div id="reason" class="muted">
+    Waiting for closed candles and verified news data
+  </div>
 
-<button id="runbt" class="neutral">Run backtest</button>
-<pre id="bt">Not run yet</pre>
+  <div class="stats">
+    <div class="stat">H1 direction<b id="h1trend">—</b></div>
+    <div class="stat">M15 structure<b id="trend">—</b></div>
+    <div class="stat">Confirmation score<b id="score">—</b></div>
+    <div class="stat">M5 RSI 14<b id="rsi">—</b></div>
+    <div class="stat">M5 ATR 14<b id="atr">—</b></div>
+    <div class="stat">Last close<b id="price">—</b></div>
+    <div class="stat">Candlestick<b id="pattern">—</b></div>
+    <div class="stat">Displacement<b id="displacement">—</b></div>
+    <div class="stat">Liquidity sweep<b id="sweep">—</b></div>
+    <div class="stat">FVG<b id="fvg">—</b></div>
+    <div class="stat">Entry reference<b id="entry">—</b></div>
+    <div class="stat">Stop loss<b id="sl">—</b></div>
+    <div class="stat">Take profit<b id="tp">—</b></div>
+    <div class="stat">Risk / reward<b>1 : 1.33</b></div>
+  </div>
+
+  <p class="muted" id="reasons"></p>
+  <p class="muted" id="feedstatus"></p>
+  <p class="muted" id="updated">Not updated</p>
+
+  <button id="approve" class="buy">Approve signal (log only)</button>
+  <button id="reject" class="sell">Reject signal (log only)</button>
+  <div id="decisionmsg" class="muted"></div>
 </div>
 
 <div class="card">
-<b>Forward paper simulation</b>
-<p class="muted">
-Trades are simulated from signals while this dashboard is polling.
-Records reset when Render restarts or redeploys.
-SL is counted first if both SL and TP are touched in one candle.
-</p>
-<pre id="paper">Waiting…</pre>
+  <b>All-instrument BUY / SELL alerts</b>
+  <p class="muted">
+    All 9 instruments · minimum score ${MIN_SCORE}/10 · fresh candles and verified news required.
+  </p>
+  <button id="enableAlerts" class="buy">
+    ENABLE PHONE ALERTS + SOUND
+  </button>
+  <div id="alertStatus" class="muted">Scanner starting…</div>
+  <div id="alertList" class="muted">No new qualifying signals.</div>
+</div>
+
+<div class="card">
+  <b>Historical backtest · returned candle window</b>
+  <p class="muted">
+    Next M5 open entry. Historical news and trading costs are excluded.
+  </p>
+  <button id="runbt" class="neutral">Run backtest</button>
+  <pre id="bt">Not run yet</pre>
+</div>
+
+<div class="card">
+  <b>Forward paper simulation</b>
+  <p class="muted">
+    Signal queued after M5 close; filled at next M5 open.
+    In-memory records reset on Render restart/redeploy.
+    SL is counted first if SL and TP touch in one candle.
+  </p>
+  <pre id="paper">Waiting…</pre>
 </div>
 
 <div class="muted">
-H1 EMA 200 · M15 swing structure, BOS/CHoCH and liquidity ·
-M5 candlesticks, displacement, FVG, RSI 14 and ATR 14.
+H1 EMA200 · M15 swing structure, BOS/CHoCH and liquidity ·
+M5 candle patterns, displacement, FVG, RSI14 and ATR14.
 High-impact news block: 15 minutes before/after.
 News verification failure means WAIT. No live orders.
 </div>
@@ -1969,51 +1639,64 @@ News verification failure means WAIT. No live orders.
 </main>
 
 <script>
-const $ = id => document.getElementById(id);
+const $=id=>document.getElementById(id);
 
-let timeframe = '5M';
+let timeframe='5M';
 let chart;
 let candleSeries;
-let current = null;
-let busy = false;
-let priceLines = [];
+let current=null;
+let busy=false;
+let priceLines=[];
+
+let alertsEnabled=false;
+let audioContext=null;
+let notified=new Set();
+let scanning=false;
+
+try {
+  notified = new Set(
+    JSON.parse(localStorage.getItem('universalProAlertHistory') || '[]')
+  );
+} catch(e) {}
 
 function initChart() {
   if (!window.LightweightCharts) {
-    $('chartmsg').textContent =
-      'Chart library did not load. Check internet connection.';
+    $('chartmsg').textContent='Chart library failed to load.';
     return;
   }
 
-  chart = LightweightCharts.createChart($('chart'), {
-    width: $('chart').clientWidth,
-    height: 340,
-    layout: {
-      background: { color: '#172438' },
-      textColor: '#d8e4f4'
-    },
-    grid: {
-      vertLines: { color: '#263850' },
-      horzLines: { color: '#263850' }
-    },
-    rightPriceScale: { borderColor: '#42536b' },
-    timeScale: {
-      borderColor: '#42536b',
-      timeVisible: true
+  chart=LightweightCharts.createChart(
+    $('chart'),
+    {
+      width:$('chart').clientWidth,
+      height:340,
+      layout:{
+        background:{color:'#172438'},
+        textColor:'#d8e4f4'
+      },
+      grid:{
+        vertLines:{color:'#263850'},
+        horzLines:{color:'#263850'}
+      },
+      rightPriceScale:{borderColor:'#42536b'},
+      timeScale:{
+        borderColor:'#42536b',
+        timeVisible:true
+      }
     }
+  );
+
+  candleSeries=chart.addCandlestickSeries({
+    upColor:'#18b77b',
+    downColor:'#e05260',
+    borderVisible:false,
+    wickUpColor:'#18b77b',
+    wickDownColor:'#e05260'
   });
 
-  candleSeries = chart.addCandlestickSeries({
-    upColor: '#18b77b',
-    downColor: '#e05260',
-    borderVisible: false,
-    wickUpColor: '#18b77b',
-    wickDownColor: '#e05260'
-  });
-
-  window.addEventListener('resize', () => {
+  window.addEventListener('resize',()=>{
     chart.applyOptions({
-      width: $('chart').clientWidth
+      width:$('chart').clientWidth
     });
   });
 }
@@ -2021,294 +1704,465 @@ function initChart() {
 async function loadChart() {
   if (!chart) return;
 
-  const symbol = $('symbol').value;
+  const symbol=$('symbol').value;
 
   try {
-    const r = await fetch(
-      '/api/candles?symbol=' +
-      encodeURIComponent(symbol) +
-      '&timeframe=' + timeframe
+    const r=await fetch(
+      '/api/candles?symbol='+encodeURIComponent(symbol)+
+      '&timeframe='+timeframe,
+      {cache:'no-store'}
     );
 
-    const d = await r.json();
+    const d=await r.json();
 
     if (!r.ok) {
-      throw new Error(d.error || 'Candle request failed');
+      throw new Error(d.error||'Candle request failed');
     }
 
     candleSeries.setData(d.bars);
 
-    priceLines.forEach(line => {
-      candleSeries.removePriceLine(line);
-    });
+    priceLines.forEach(x=>candleSeries.removePriceLine(x));
+    priceLines=[];
 
-    priceLines = [];
-
-    const markers = [];
+    const markers=[];
 
     if (
       current &&
-      current.signal !== 'WAIT' &&
+      current.signal!=='WAIT' &&
       d.bars.length &&
       current.barTime
     ) {
-      const seconds = timeframe === '5M'
-        ? 300
-        : timeframe === '15M'
-          ? 900
-          : 3600;
+      const secs =
+        timeframe==='5M' ? 300 :
+        timeframe==='15M' ? 900 : 3600;
 
       markers.push({
-        time: Math.floor(current.barTime / (seconds * 1000)) * seconds,
-        position: current.signal === 'BUY'
-          ? 'belowBar'
-          : 'aboveBar',
-        color: current.signal === 'BUY'
-          ? '#18c987'
-          : '#ef5965',
-        shape: current.signal === 'BUY'
-          ? 'arrowUp'
-          : 'arrowDown',
-        text: current.signal
+        time:Math.floor(current.barTime/(secs*1000))*secs,
+        position:current.signal==='BUY'?'belowBar':'aboveBar',
+        color:current.signal==='BUY'?'#18c987':'#ef5965',
+        shape:current.signal==='BUY'?'arrowUp':'arrowDown',
+        text:current.signal
       });
     }
 
     candleSeries.setMarkers(markers);
 
     $('chartmsg').textContent =
-      d.bars.length + ' closed candles · ' + timeframe;
+      d.bars.length+' closed candles · '+timeframe+' · '+
+      (d.freshness?.ok?'fresh':'check feed');
 
-    if (current && current.entry !== null) {
-      const lines = [
-        ['entry', '#62c9ff'],
-        ['stopLoss', '#e05260'],
-        ['takeProfit', '#18b77b']
-      ];
-
-      for (const [k, color] of lines) {
-        if (current[k] !== null && current[k] !== undefined) {
+    if (current && current.entry!==null) {
+      for (const [k,color] of [
+        ['entry','#62c9ff'],
+        ['stopLoss','#e05260'],
+        ['takeProfit','#18b77b']
+      ]) {
+        if (current[k]!==null && current[k]!==undefined) {
           priceLines.push(
             candleSeries.createPriceLine({
-              price: current[k],
+              price:current[k],
               color,
-              lineWidth: 1,
-              lineStyle: 2,
-              axisLabelVisible: true,
+              lineWidth:1,
+              lineStyle:2,
+              axisLabelVisible:true,
               title:
-                k === 'stopLoss' ? 'SL' :
-                k === 'takeProfit' ? 'TP' :
-                'ENTRY'
+                k==='stopLoss'?'SL':
+                k==='takeProfit'?'TP':'ENTRY'
             })
           );
         }
       }
     }
 
-  } catch (e) {
-    $('chartmsg').textContent =
-      'Chart unavailable: ' + e.message;
+  } catch(e) {
+    $('chartmsg').textContent='Chart unavailable: '+e.message;
+  }
+}
+
+async function loadPaper() {
+  try {
+    const r=await fetch('/api/paper',{cache:'no-store'});
+    const d=await r.json();
+
+    $('paper').textContent=JSON.stringify({
+      closedTrades:d.metrics.trades,
+      openTrades:d.metrics.open,
+      wins:d.metrics.wins,
+      losses:d.metrics.losses,
+      winRatePercent:d.metrics.winRate,
+      profitFactor:d.metrics.profitFactor,
+      netR:d.metrics.netR,
+      expectancyR:d.metrics.expectancyR,
+      maxDrawdownR:d.metrics.maxDrawdownR,
+      pending:d.pending,
+      bySymbol:d.bySymbol,
+      warning:d.warning
+    },null,2);
+
+  } catch(e) {
+    $('paper').textContent=e.message;
   }
 }
 
 async function refresh() {
   if (busy) return;
 
-  busy = true;
+  busy=true;
 
   try {
-    const symbol = $('symbol').value;
+    const symbol=$('symbol').value;
 
-    const r = await fetch(
-      '/api/signal?symbol=' + encodeURIComponent(symbol)
+    const r=await fetch(
+      '/api/signal?symbol='+encodeURIComponent(symbol),
+      {cache:'no-store'}
     );
 
-    const d = await r.json();
-    current = d;
+    const d=await r.json();
+    current=d;
 
     if (!r.ok || !d.connected) {
-      throw new Error(d.error || 'Signal unavailable');
+      throw new Error(d.error||'Signal unavailable');
     }
 
     $('conn').textContent =
-      'Market candles responding · DEMO research';
+      d.feed?.ok
+        ? 'Market candles responding · FRESH'
+        : 'DATA BLOCKED · STALE / INCOMPLETE';
 
-    $('sig').textContent = d.signal;
+    $('sig').textContent=d.signal;
 
     $('sig').style.color =
-      d.signal === 'BUY' ? '#24d18b' :
-      d.signal === 'SELL' ? '#ff6974' :
-      '#edf3ff';
+      d.signal==='BUY'?'#24d18b':
+      d.signal==='SELL'?'#ff6974':'#edf3ff';
 
     $('reason').textContent =
       d.newsBlocked
-        ? 'NEWS BLOCK: ' + (d.newsReason || 'unverified')
-        : d.signal === 'WAIT'
-          ? 'No qualifying setup. See confirmation reasons below.'
+        ? 'NEWS BLOCK: '+(d.newsReason||'unverified')
+        : d.signal==='WAIT'
+          ? 'No qualifying setup. See reasons below.'
           : 'Qualifying setup detected. Manual review required.';
 
-    $('h1trend').textContent = d.h1Trend || '—';
-    $('trend').textContent = d.trend || '—';
-    $('score').textContent =
-      d.score + ' / ' + d.maximumScore +
-      ' (minimum ' + d.minimumScore + ')';
+    $('h1trend').textContent=d.h1Trend||'—';
+    $('trend').textContent=d.trend||'—';
 
-    $('rsi').textContent = d.rsi ?? '—';
-    $('atr').textContent = d.atr ?? '—';
-    $('price').textContent = d.price ?? '—';
-    $('pattern').textContent = d.candlePattern || '—';
-    $('displacement').textContent = d.displacement || '—';
+    $('score').textContent=
+      d.score+' / '+d.maximumScore+
+      ' (minimum '+d.minimumScore+')';
 
-    $('sweep').textContent =
+    $('rsi').textContent=d.rsi??'—';
+    $('atr').textContent=d.atr??'—';
+    $('price').textContent=d.price??'—';
+    $('pattern').textContent=d.candlePattern||'—';
+
+    $('displacement').textContent=d.displacement||'—';
+
+    $('sweep').textContent=
       d.liquidity
-        ? d.liquidity.sweepLow
-          ? 'LOW SWEEP'
-          : d.liquidity.sweepHigh
-            ? 'HIGH SWEEP'
-            : 'NONE'
+        ? (
+            d.liquidity.sweepLow
+              ? 'LOW SWEEP'
+              : d.liquidity.sweepHigh
+                ? 'HIGH SWEEP'
+                : 'NONE'
+          )
         : '—';
 
-    $('fvg').textContent =
+    $('fvg').textContent=
       d.fvg
-        ? d.fvg.direction + (d.fvg.retest ? ' RETEST' : '')
+        ? d.fvg.direction+(d.fvg.retest?' RETEST':'')
         : '—';
 
-    $('entry').textContent = d.entry ?? '—';
-    $('sl').textContent = d.stopLoss ?? '—';
-    $('tp').textContent = d.takeProfit ?? '—';
+    $('entry').textContent=d.entry??'—';
+    $('sl').textContent=d.stopLoss??'—';
+    $('tp').textContent=d.takeProfit??'—';
 
-    $('reasons').textContent =
-      'Confirmation: ' + (d.reasons || []).join(' · ');
+    $('reasons').textContent=
+      'Confirmation: '+(d.reasons||[]).join(' · ');
 
-    $('updated').textContent =
-      'Updated ' + new Date(d.updated).toLocaleString() +
-      ' · candle ' +
-      (d.barTime ? new Date(d.barTime).toLocaleString() : '—');
+    $('feedstatus').textContent=
+      'Feed checks: '+
+      (d.feed?.checks||[])
+        .map(x=>x.reason+' '+(x.ok?'OK':'BLOCKED'))
+        .join(' | ');
+
+    $('updated').textContent=
+      'Updated '+new Date(d.updated).toLocaleString()+
+      ' · M5 candle '+
+      (d.barTime?new Date(d.barTime).toLocaleString():'—');
 
     await loadChart();
     await loadPaper();
 
-  } catch (e) {
-    $('conn').textContent = 'DATA ERROR';
-    $('sig').textContent = 'WAIT';
-    $('reason').textContent = e.message;
+  } catch(e) {
+    $('conn').textContent='DATA ERROR';
+    $('sig').textContent='WAIT';
+    $('reason').textContent=e.message;
 
   } finally {
-    busy = false;
-  }
-}
-
-async function loadPaper() {
-  try {
-    const r = await fetch('/api/paper');
-    const d = await r.json();
-    const m = d.metrics;
-
-    $('paper').textContent = JSON.stringify({
-      closedTrades: m.trades,
-      openTrades: m.open,
-      wins: m.wins,
-      losses: m.losses,
-      winRatePercent: m.winRate,
-      profitFactor: m.profitFactor,
-      netR: m.netR,
-      expectancyR: m.expectancyR,
-      maxDrawdownR: m.maxDrawdownR,
-      bySymbol: d.bySymbol,
-      warning: d.warning
-    }, null, 2);
-
-  } catch (e) {
-    $('paper').textContent = e.message;
+    busy=false;
   }
 }
 
 async function decision(choice) {
-  if (!current || !['BUY', 'SELL'].includes(current.signal)) {
-    $('decisionmsg').textContent =
+  if (
+    !current ||
+    !['BUY','SELL'].includes(current.signal)
+  ) {
+    $('decisionmsg').textContent=
       'No BUY/SELL signal to approve or reject.';
     return;
   }
 
   try {
-    const r = await fetch('/api/decision', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        symbol: current.symbol,
-        decision: choice,
-        signal: current.signal,
-        barTime: current.barTime
+    const r=await fetch('/api/decision',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        symbol:current.symbol,
+        decision:choice,
+        signal:current.signal,
+        barTime:current.barTime
       })
     });
 
-    const d = await r.json();
+    const d=await r.json();
 
     if (!r.ok) throw new Error(d.error);
 
-    $('decisionmsg').textContent =
-      choice + ' recorded · no order placed';
+    $('decisionmsg').textContent=
+      choice+' recorded · no order placed';
 
-  } catch (e) {
-    $('decisionmsg').textContent =
-      'Could not record: ' + e.message;
+  } catch(e) {
+    $('decisionmsg').textContent=
+      'Could not record: '+e.message;
   }
 }
 
-$('symbol').addEventListener('change', () => {
-  current = null;
+function sound() {
+  if (
+    !alertsEnabled ||
+    !audioContext ||
+    audioContext.state!=='running'
+  ) return;
+
+  const o=audioContext.createOscillator();
+  const g=audioContext.createGain();
+
+  o.type='sine';
+  o.frequency.value=850;
+
+  g.gain.setValueAtTime(.18,audioContext.currentTime);
+
+  g.gain.exponentialRampToValueAtTime(
+    .001,
+    audioContext.currentTime+.7
+  );
+
+  o.connect(g);
+  g.connect(audioContext.destination);
+
+  o.start();
+  o.stop(audioContext.currentTime+.7);
+}
+
+function alertKey(s) {
+  return [s.symbol,s.signal,s.barTime].join('|');
+}
+
+function showAlert(s) {
+  const msg=
+    s.symbol+' — '+s.signal+
+    ' | Entry '+s.entry+
+    ' | SL '+s.stopLoss+
+    ' | TP '+s.takeProfit+
+    ' | Score '+s.score+'/10';
+
+  const el=document.createElement('div');
+
+  el.className='stat';
+  el.style.marginTop='8px';
+
+  el.textContent=
+    new Date().toLocaleTimeString()+' — '+msg;
+
+  $('alertList').prepend(el);
+
+  while ($('alertList').children.length>10) {
+    $('alertList').removeChild($('alertList').lastChild);
+  }
+
+  sound();
+
+  if (
+    'Notification' in window &&
+    Notification.permission==='granted'
+  ) {
+    try {
+      new Notification(
+        'UNIVERSAL SIGNAL PRO — '+s.signal,
+        {
+          body:msg,
+          tag:alertKey(s),
+          requireInteraction:true
+        }
+      );
+    } catch(e) {}
+  }
+}
+
+async function scanAlerts() {
+  if (scanning) return;
+
+  scanning=true;
+
+  try {
+    const r=await fetch('/api/signals',{cache:'no-store'});
+    const d=await r.json();
+
+    if (!r.ok || !d.connected) {
+      throw new Error(d.error||'Scanner unavailable');
+    }
+
+    $('alertStatus').textContent=
+      'SCANNING '+d.symbolsScanned+'/'+d.totalSymbols+
+      ' instruments · '+
+      new Date(d.updated).toLocaleTimeString()+
+      (alertsEnabled?' · ALERTS ACTIVE':' · TAP TO ENABLE');
+
+    const good=(d.signals||[]).filter(s=>s.alertEligible);
+
+    if (!alertsEnabled) {
+      if (!good.length && !$('alertList').children.length) {
+        $('alertList').textContent=
+          'Monitoring. No qualifying BUY/SELL signals yet.';
+      }
+      return;
+    }
+
+    for (const s of good) {
+      const k=alertKey(s);
+
+      if (notified.has(k)) continue;
+
+      notified.add(k);
+
+      try {
+        localStorage.setItem(
+          'universalProAlertHistory',
+          JSON.stringify(Array.from(notified).slice(-300))
+        );
+      } catch(e) {}
+
+      showAlert(s);
+    }
+
+    if (!good.length && !$('alertList').children.length) {
+      $('alertList').textContent=
+        'No qualifying BUY/SELL signals. Monitoring continues.';
+    }
+
+  } catch(e) {
+    $('alertStatus').textContent='SCANNER ERROR — '+e.message;
+
+  } finally {
+    scanning=false;
+  }
+}
+
+$('enableAlerts').onclick=async()=>{
+  try {
+    const AC=window.AudioContext||window.webkitAudioContext;
+
+    if (AC && !audioContext) {
+      audioContext=new AC();
+    }
+
+    if (audioContext && audioContext.state==='suspended') {
+      await audioContext.resume();
+    }
+
+    let permission='unsupported';
+
+    if ('Notification' in window) {
+      permission=Notification.permission;
+
+      if (permission==='default') {
+        permission=await Notification.requestPermission();
+      }
+    }
+
+    alertsEnabled=true;
+
+    $('alertStatus').textContent=
+      permission==='granted'
+        ? 'ACTIVE — phone notifications and sound enabled.'
+        : 'ACTIVE — sound enabled; phone notifications unavailable or denied.';
+
+    sound();
+    scanAlerts();
+
+  } catch(e) {
+    $('alertStatus').textContent='Activation error: '+e.message;
+  }
+};
+
+$('symbol').addEventListener('change',()=>{
+  current=null;
   refresh();
 });
 
-$('m5').onclick = () => {
-  timeframe = '5M';
+$('m5').onclick=()=>{
+  timeframe='5M';
   loadChart();
 };
 
-$('m15').onclick = () => {
-  timeframe = '15M';
+$('m15').onclick=()=>{
+  timeframe='15M';
   loadChart();
 };
 
-$('h1').onclick = () => {
-  timeframe = '1H';
+$('h1').onclick=()=>{
+  timeframe='1H';
   loadChart();
 };
 
-$('approve').onclick = () => decision('APPROVED');
-$('reject').onclick = () => decision('REJECTED');
+$('approve').onclick=()=>decision('APPROVED');
+$('reject').onclick=()=>decision('REJECTED');
 
-$('runbt').onclick = async () => {
-  const b = $('runbt');
+$('runbt').onclick=async()=>{
+  const b=$('runbt');
 
-  b.disabled = true;
-  $('bt').textContent = 'Running backtest…';
+  b.disabled=true;
+  $('bt').textContent='Running backtest…';
 
   try {
-    const r = await fetch(
-      '/api/backtest?symbol=' +
-      encodeURIComponent($('symbol').value)
+    const r=await fetch(
+      '/api/backtest?symbol='+encodeURIComponent($('symbol').value)
     );
 
-    const d = await r.json();
+    const d=await r.json();
 
-    if (!r.ok) throw new Error(d.error || 'Backtest failed');
+    if (!r.ok) {
+      throw new Error(d.error||'Backtest failed');
+    }
 
-    $('bt').textContent = JSON.stringify(d, null, 2);
+    $('bt').textContent=JSON.stringify(d,null,2);
 
-  } catch (e) {
-    $('bt').textContent =
-      'Backtest unavailable: ' + e.message;
+  } catch(e) {
+    $('bt').textContent='Backtest unavailable: '+e.message;
 
   } finally {
-    b.disabled = false;
+    b.disabled=false;
   }
 };
 
 initChart();
 refresh();
-setInterval(refresh, 30000);
-</script>
+scanAlerts();
 
+setInterval(refresh,30000);
+setInterval(scanAlerts,30000);
+</script>
 </body>
 </html>`);
 });
